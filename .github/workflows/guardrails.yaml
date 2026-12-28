@@ -57,3 +57,28 @@ jobs:
 
       - name: Ensure guardrails did not mutate tracked files
         run: git diff --exit-code
+
+  docker-smoke:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Resolve release bases
+        id: bases
+        run: |
+          set -euo pipefail
+          digests="$(./scripts/docker-base-digests.sh)"
+          printf '%s\n' "$digests" >> "${GITHUB_OUTPUT}"
+
+      - name: Build and smoke-test both images without publishing
+        env:
+          GO_IMAGE: ${{ steps.bases.outputs.golang_image }}@${{ steps.bases.outputs.golang_digest }}
+          CERTS_IMAGE: ${{ steps.bases.outputs.certs_image }}@${{ steps.bases.outputs.certs_digest }}
+        run: |
+          docker info >/dev/null
+          make docker-smoke-all CLIENT_RUNTIME_IMAGE="$CERTS_IMAGE" VERSION="$GITHUB_SHA"
+          docker image inspect "nauthilus-director:$GITHUB_SHA" "nauthilus-directorctl:$GITHUB_SHA" >/dev/null

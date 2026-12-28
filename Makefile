@@ -8,10 +8,10 @@ DOCKER ?= docker
 SYSTEMD_ANALYZE ?= systemd-analyze
 IMAGE_TAG ?= $(APP_NAME):$(VERSION)
 CLIENT_IMAGE_TAG ?= $(APP_NAME)ctl:$(VERSION)
-GO_IMAGE ?= golang:1.26.12-alpine3.23
-CERTS_IMAGE ?= alpine:3.23
+GO_IMAGE ?= golang:1.26.12-alpine3.24
+CERTS_IMAGE ?= alpine:3.24
 RUNTIME_IMAGE ?= scratch
-CLIENT_RUNTIME_IMAGE ?= alpine:3.23
+CLIENT_RUNTIME_IMAGE ?= alpine:3.24
 REVISION ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 BUILD_DATE ?= unknown
 IMAGE_SOURCE ?= https://github.com/croessner/nauthilus-director
@@ -199,6 +199,7 @@ check-packaging:
 
 check-release-hardening:
 	bash ./scripts/check-release-hardening.sh
+	bash ./scripts/test-docker-base-digests.sh
 
 systemd-verify:
 	@set -e; \

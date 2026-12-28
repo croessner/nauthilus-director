@@ -59,10 +59,10 @@ The target uses the following overridable variables:
 | `REVISION` | Short Git revision or `unknown` | OCI revision label. |
 | `BUILD_DATE` | `unknown` | OCI created label; set an RFC 3339 timestamp when desired. |
 | `IMAGE_SOURCE` | Repository URL | OCI source label. |
-| `GO_IMAGE` | `golang:1.26.12-alpine3.23` | Go build-stage image. |
-| `CERTS_IMAGE` | `alpine:3.23` | CA-certificate and passwd/group preparation image. |
+| `GO_IMAGE` | `golang:1.26.12-alpine3.24` | Go build-stage image. |
+| `CERTS_IMAGE` | `alpine:3.24` | CA-certificate and passwd/group preparation image. |
 | `RUNTIME_IMAGE` | `scratch` | Final runtime image. |
-| `CLIENT_RUNTIME_IMAGE` | `alpine:3.23` | Final operator client runtime image. |
+| `CLIENT_RUNTIME_IMAGE` | `alpine:3.24` | Final operator client runtime image. |
 | `DOCKER_BUILD_FLAGS` | empty | Extra flags passed to `docker build`. |
 
 Example with explicit metadata:
