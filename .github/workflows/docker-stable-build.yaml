@@ -24,8 +24,8 @@ permissions:
   packages: write
 
 env:
-  CERTS_IMAGE: alpine:3.23
-  GO_IMAGE: golang:1.26.12-alpine3.23
+  CERTS_IMAGE: alpine:3.24
+  GO_IMAGE: golang:1.26.12-alpine3.24
   OCI_CLIENT_IMAGE_DESCRIPTION: >-
     Nauthilus Director operator CLI, manpages and troubleshooting tools
   OCI_SERVER_IMAGE_DESCRIPTION: >-
@@ -60,9 +60,9 @@ jobs:
       - name: Resolve base image digests
         id: base_digests
         run: |
-          while IFS= read -r line; do
-            echo "${line}" >> "${GITHUB_OUTPUT}"
-          done < <(./workflow-src/scripts/docker-base-digests.sh)
+          set -euo pipefail
+          digests="$(./workflow-src/scripts/docker-base-digests.sh)"
+          printf '%s\n' "$digests" >> "${GITHUB_OUTPUT}"
 
       - name: Extract release metadata
         id: release_metadata

@@ -59,9 +59,9 @@ jobs:
       - name: Resolve current base image digests
         id: base_digests
         run: |
-          while IFS= read -r line; do
-            echo "${line}" >> "${GITHUB_OUTPUT}"
-          done < <(./scripts/docker-base-digests.sh)
+          set -euo pipefail
+          digests="$(./scripts/docker-base-digests.sh)"
+          printf '%s\n' "$digests" >> "${GITHUB_OUTPUT}"
 
       - name: Compare against published stable image
         id: compare
