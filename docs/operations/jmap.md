@@ -8,8 +8,8 @@ state while the request runs and forwards the request unchanged to the selected
 JMAP backend.
 
 The director never translates between JMAP and IMAP, POP3, LMTP or ManageSieve,
-never interprets JMAP method calls and never aggregates accounts across
-backends. A deployment whose backends do not speak JMAP cannot use this
+never aggregates accounts across backends, and reads JMAP itself only on a
+listener with [services](#services). A deployment whose backends do not speak JMAP cannot use this
 listener.
 
 ## Request Flow
@@ -95,7 +95,8 @@ Choose limits at least as large as the backend's own (`max_size_request`,
 `max_size_upload`), or clients see the director's 413 before the backend's
 JMAP-level error.
 
-Request and response bodies are streamed, never buffered. Range requests,
+Request and response bodies are streamed, never buffered, except on a listener with
+[services](#services). Range requests,
 `Content-Disposition`, `Content-Security-Policy`, `X-Content-Type-Options`
 and every other end-to-end header pass through unchanged; hop-by-hop headers
 are handled per HTTP. The `Host` header keeps the public name the client used.
@@ -111,6 +112,64 @@ the director's public URL (`apiUrl`, `downloadUrl`, `uploadUrl`,
 the origin of these four URLs in every successful session response with it and
 logs a `jmap.session_url` warning naming the mismatching property; it does not
 rewrite the document.
+
+## Services
+
+The mail store of an account need not serve every part of JMAP. A mail transport,
+for example, may own submission. `jmap.services` gives capabilities and data types
+to such products, and the director joins them with the mail store, the *primary*,
+to one JMAP server for the client:
+
+```yaml
+jmap:
+  services:
+    submission:
+      backend_pool: jmap-submission
+      capabilities: ["urn:ietf:params:jmap:submission"]
+      data_types: [Identity, EmailSubmission]
+      timeout: 5m
+```
+
+- **Method calls** go to the owner of their data type, the part of the name before
+  the slash. Everything no service owns goes to the primary. A request for the
+  primary alone passes unchanged, except that owned capabilities are removed from
+  `using`. A request for several products is divided into runs that are executed in
+  order; the director resolves result references between them and passes creation
+  IDs on. No part is ever sent twice.
+- **The session** has the accounts and URLs of the primary, the owned capabilities
+  of their services and the smallest request limits of all products. A service that
+  does not answer within 10 seconds is left out. The state of such a session differs
+  from the one that every API response names, so a client that compares them reads
+  the session again; another client finds the capability when it next connects.
+- **Event streams** with owned types are joined from the streams of the products.
+  Web push stays with the primary and covers its types only.
+- **Failures.** If one product fails, the calls for the others still count. Its own
+  calls get `serverUnavailable` when nothing happened and `serverPartialFail` when
+  the outcome of a change is open.
+- **Refusals.** A request that is not strictly a JMAP request object, down to unique
+  member names, is refused with `notJSON` or `notRequest`, because two products could
+  read it differently. So is one that exceeds the limits of a service it needs or
+  names a capability the service does not offer, before any part of it is executed.
+  The director learns both from the session of the service and reads it at most every
+  five minutes for this purpose.
+
+All backends of a service pool serve every account: they share one `shard_tag`, and
+a service request opens no placement. Selection, health, weight, drain and
+maintenance work as for other pools. Bodies and answers of divided requests are
+held in memory, bounded per request (12 MiB of answers and up to 64 MiB for those
+to changes), per account (128 MiB) and per listener (1 GiB). Requests and sessions
+have a second budget of the same size, so that a slow service refuses nobody the
+mail store. Beyond them the answer is 503 with `Retry-After`. The budgets count the
+documents; parsed ones occupy more, so give the process memory in reserve.
+
+A service that reads messages from the mail store needs a second JMAP listener
+without `services`, reachable for the service only. On that path every request comes
+from the address of the service, so limits per client address must allow for it.
+
+Before a capability gets a service, switch off the primary's own implementation.
+The service receives the credentials of the user, as the mail store does; treat it
+with the same trust. [Backend requirements](#backend-requirements) names what it
+must fulfill.
 
 ## Authentication
 
@@ -285,7 +344,8 @@ Labels: `protocol`, `listener`, `backend_pool`, `operation` (`session`, `api`,
 `none`) and `reason_class` (`ok`, `auth`, `routing`, `no_backend`,
 `backend_connect`, `timeout`, `size_body_too_large`, `not_found`,
 `unsupported`, `control_action`, `canceled`, `unavailable`,
-`temporary_failure`). Paths, account names, client addresses and backend
+`temporary_failure`). Each request to a service adds an event with the pool of the
+service as `backend_pool`. Paths, account names, client addresses and backend
 identifiers are never labels. Logs may name the backend identifier and shard
 tag, never the account or a credential. Backend PROXY headers are counted in
 `nauthilus_director_backend_proxy_protocol_total` like for the other protocols.
@@ -405,6 +465,9 @@ TLS, with director-owned backend credentials or with `deep_check`.
   Nauthilus, and require the same token audience or resource.
 - Accept PROXY v2 from the director's addresses before TLS, and trust
   client addresses only from those peers.
+- On a listener with `services`, each product answers 4xx or 503 only when it has
+  executed no method, honors `createdIds`, accepts the same credentials as the
+  others and keeps idle connections for longer than 30 seconds.
 - Optionally refuse accounts that belong to another shard, as defence in depth
   behind the director's own fail-closed routing.
 
@@ -414,7 +477,7 @@ TLS, with director-owned backend credentials or with `deep_check`.
   `Upgrade` header are refused with 400.
 - No CORS handling: preflight `OPTIONS` requests are answered 405, so browser
   clients on another origin are not supported.
-- No session resource rewriting; backends must advertise the public URL.
+- No rewriting of session URLs; backends must advertise the public URL.
 - Route lookup (`nauthilus-directorctl route lookup --protocol jmap`) uses the
   shared resolver and shows a hash fallback for attributes without a shard,
   although live JMAP traffic is refused under the default `missing_shard`.

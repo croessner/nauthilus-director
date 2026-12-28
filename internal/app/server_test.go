@@ -94,7 +94,7 @@ func TestRoutingResolverUsesConfiguredAuthAttributeNames(t *testing.T) {
 
 // TestSessionHandlerFactoryDispatchesSieve verifies the app path recognizes ManageSieve listeners.
 func TestSessionHandlerFactoryDispatchesSieve(t *testing.T) {
-	factory := sessionHandlerFactory(nil, nil, nil, nil, nil, 0, nil, nil, "test-version")
+	factory := sessionHandlerFactory(nil, nil, nil, nil, nil, 0, nil, nil, "test-version", nil)
 	handler := factory(listener.SessionOptions{
 		ListenerName: "sieve",
 		Config:       config.DefaultConfig().Director.Listeners["sieve"],
@@ -164,7 +164,7 @@ func TestSessionHandlerFactoryPassesSieveGreetingPolicy(t *testing.T) {
 		SoftwareVersion: &softwareVersion,
 	}
 
-	factory := sessionHandlerFactory(nil, nil, nil, nil, nil, 0, nil, nil, "test-version")
+	factory := sessionHandlerFactory(nil, nil, nil, nil, nil, 0, nil, nil, "test-version", nil)
 	handler := factory(listener.SessionOptions{
 		ListenerName: "sieve",
 		Config:       listenerConfig,
@@ -261,7 +261,7 @@ func TestSessionHandlerFactoryPassesGreetingPolicyToFrontendHandlers(t *testing.
 				SoftwareVersion: &softwareVersion,
 			})
 
-			factory := sessionHandlerFactory(nil, nil, nil, nil, nil, 0, nil, nil, "test-version")
+			factory := sessionHandlerFactory(nil, nil, nil, nil, nil, 0, nil, nil, "test-version", nil)
 			handler := factory(listener.SessionOptions{
 				ListenerName: testCase.listenerName,
 				Config:       listenerConfig,
@@ -296,7 +296,7 @@ func TestControlTLSConfigRejectsRequiredClientCertWithoutCA(t *testing.T) {
 
 // TestSessionHandlerFactoryDispatchesPOP3 verifies the app path recognizes POP3 listeners.
 func TestSessionHandlerFactoryDispatchesPOP3(t *testing.T) {
-	factory := sessionHandlerFactory(nil, nil, nil, nil, nil, 0, nil, nil, "test-version")
+	factory := sessionHandlerFactory(nil, nil, nil, nil, nil, 0, nil, nil, "test-version", nil)
 	handler := factory(listener.SessionOptions{
 		ListenerName: "pop3",
 		Config:       config.DefaultConfig().Director.Listeners["pop3"],
@@ -319,7 +319,7 @@ func TestSessionHandlerFactoryDispatchesPOP3(t *testing.T) {
 
 // TestSessionHandlerFactoryDispatchesJMAP verifies the app path recognizes JMAP listeners.
 func TestSessionHandlerFactoryDispatchesJMAP(t *testing.T) {
-	factory := sessionHandlerFactory(nil, nil, nil, nil, nil, 0, nil, nil, "test-version")
+	factory := sessionHandlerFactory(nil, nil, nil, nil, nil, 0, nil, nil, "test-version", nil)
 	options := listener.SessionOptions{
 		ListenerName: "jmap",
 		Config: config.ListenerConfig{

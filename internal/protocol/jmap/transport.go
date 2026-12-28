@@ -69,8 +69,9 @@ func newTransportFactory(cfg Config) *transportFactory {
 }
 
 // forDownstream returns the transport that serves one frontend connection towards one backend.
-func (f *transportFactory) forDownstream(downstream *downstreamConn, target backend.Backend) (*http.Transport, bool) {
-	return downstream.transport(target.Identifier, func() *http.Transport {
+// The owner keeps the transports of services apart, whose timeouts differ.
+func (f *transportFactory) forDownstream(downstream *downstreamConn, owner *service, target backend.Backend) (*http.Transport, bool) {
+	return downstream.transport(productName(owner)+"/"+target.Identifier, func() *http.Transport {
 		return f.newTransport(target, &backend.ProxyAddresses{
 			Source:      downstream.source,
 			Destination: downstream.destination,

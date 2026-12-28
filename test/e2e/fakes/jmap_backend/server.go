@@ -64,6 +64,8 @@ type Options struct {
 	HealthStatus         int
 	// APIDelay holds every API response back, for tests of long-running requests.
 	APIDelay time.Duration
+	// Handler replaces every endpoint but health, for tests that need a product of their own.
+	Handler http.Handler
 }
 
 // Request is one recorded backend request.
@@ -123,11 +125,17 @@ func Start(t testing.TB, options Options) *Server {
 
 	fake := &Server{options: options, listener: raw}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/.well-known/jmap", fake.handleSession)
-	mux.HandleFunc("/jmap/api/", fake.handleAPI)
-	mux.HandleFunc("/jmap/upload/", fake.handleUpload)
-	mux.HandleFunc("/jmap/download/", fake.handleDownload)
-	mux.HandleFunc("/jmap/eventsource/", fake.handleEventSource)
+
+	if options.Handler != nil {
+		mux.Handle("/", options.Handler)
+	} else {
+		mux.HandleFunc("/.well-known/jmap", fake.handleSession)
+		mux.HandleFunc("/jmap/api/", fake.handleAPI)
+		mux.HandleFunc("/jmap/upload/", fake.handleUpload)
+		mux.HandleFunc("/jmap/download/", fake.handleDownload)
+		mux.HandleFunc("/jmap/eventsource/", fake.handleEventSource)
+	}
+
 	mux.HandleFunc("/jmap/healthz", fake.handleHealth)
 
 	fake.server = &http.Server{
@@ -239,7 +247,7 @@ func (s *Server) handleSession(writer http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-// handleAPI answers a fixed method response naming the backend and the received body size.
+// handleAPI answers every call with an empty result and names the backend and the received body size.
 func (s *Server) handleAPI(writer http.ResponseWriter, request *http.Request) {
 	body, _ := io.ReadAll(request.Body)
 
@@ -251,9 +259,23 @@ func (s *Server) handleAPI(writer http.ResponseWriter, request *http.Request) {
 		}
 	}
 
+	var parsed struct {
+		MethodCalls [][]any `json:"methodCalls"`
+	}
+
+	_ = json.Unmarshal(body, &parsed)
+
+	responses := []any{}
+
+	for _, call := range parsed.MethodCalls {
+		if len(call) == 3 {
+			responses = append(responses, []any{call[0], map[string]any{}, call[2]})
+		}
+	}
+
 	writer.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(writer).Encode(map[string]any{
-		"methodResponses": []any{},
+		"methodResponses": responses,
 		"sessionState":    "fixture-state",
 		"backend":         s.options.Name,
 		"requestBytes":    len(body),

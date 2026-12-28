@@ -49,6 +49,7 @@ type proxyTarget struct {
 	backend    backend.Backend
 	downstream *downstreamConn
 	record     *requestRecord
+	service    *service // nil for the listener's own pool
 }
 
 type proxyTargetContextKey struct{}
@@ -125,7 +126,12 @@ func (t downstreamRoundTripper) RoundTrip(request *http.Request) (*http.Response
 		return nil, errDownstreamClosed
 	}
 
-	transport, ok := t.factory.forDownstream(target.downstream, target.backend)
+	factory := t.factory
+	if target.service != nil {
+		factory = target.service.transports
+	}
+
+	transport, ok := factory.forDownstream(target.downstream, target.service, target.backend)
 	if !ok {
 		return nil, errDownstreamClosed
 	}
@@ -142,7 +148,7 @@ func (h *Handler) modifyResponse(response *http.Response) error {
 
 	target.record.backendStatus = response.StatusCode
 
-	if target.record.endpoint == endpointSession && response.StatusCode == http.StatusOK {
+	if target.service == nil && target.record.endpoint == endpointSession && response.StatusCode == http.StatusOK {
 		h.inspectSessionResource(response)
 	}
 
@@ -153,12 +159,18 @@ func (h *Handler) modifyResponse(response *http.Response) error {
 func (h *Handler) proxyError(writer http.ResponseWriter, request *http.Request, err error) {
 	record := recordFromContext(request.Context())
 
+	// Neither error leaves a connection the request could have been written to.
+	record.notSent = errors.Is(err, ErrBackendConnect) || errors.Is(err, ErrBackendTLS)
+
 	var tooLarge *http.MaxBytesError
 
 	switch {
 	case errors.As(err, &tooLarge):
 		record.setReason(reasonBodyTooLarge)
 		h.writeProblem(writer, http.StatusRequestEntityTooLarge, "request body too large")
+	case errors.Is(request.Context().Err(), context.DeadlineExceeded):
+		record.setReason(reasonTimeout)
+		h.writeProblem(writer, http.StatusGatewayTimeout, "backend timeout")
 	case request.Context().Err() != nil:
 		record.setReason(reasonCanceled)
 	case isTimeout(err):

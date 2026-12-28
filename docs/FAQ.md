@@ -787,7 +787,8 @@ A `protocol: jmap` listener is an HTTPS reverse proxy for JMAP backends. It
 forwards only `/.well-known/jmap`, `/jmap/api/`, `/jmap/upload/…`,
 `/jmap/download/…` and `/jmap/eventsource/`; every other path is answered 404
 and protocol upgrades (JMAP over WebSocket) are refused. The Director never
-translates JMAP into IMAP or interprets JMAP method calls.
+translates JMAP into IMAP. It reads method calls only when `jmap.services` gives
+part of JMAP, such as submission, to another product than the mail store.
 
 Every request is authenticated through Nauthilus: Basic with protocol `jmap`
 and method `plain`, or Bearer through token introspection with the listener's

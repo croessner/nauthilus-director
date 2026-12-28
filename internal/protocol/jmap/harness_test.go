@@ -18,6 +18,7 @@
 package jmap
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -346,6 +347,8 @@ type harnessOptions struct {
 	settings   func(*config.JMAPListenerConfig)
 	attributes map[string][]string
 	apiDelay   time.Duration
+	primary    http.Handler // replaces the endpoints of backend a
+	service    http.Handler // answers for the service "submission"
 }
 
 // startHarness starts two fake backends and a JMAP handler behind a loopback TLS listener.
@@ -354,7 +357,7 @@ func startHarness(t *testing.T, options harnessOptions) *harness {
 
 	certificate := newTestCertificate(t)
 	backendTLS := &tls.Config{Certificates: []tls.Certificate{certificate.certificate}, MinVersion: tls.VersionTLS12}
-	backendA := jmapbackend.Start(t, jmapbackend.Options{Name: "a", TLSConfig: backendTLS, RequireProxyProtocol: true, PublicBaseURL: testPublicBaseURL, APIDelay: options.apiDelay})
+	backendA := jmapbackend.Start(t, jmapbackend.Options{Name: "a", TLSConfig: backendTLS, RequireProxyProtocol: true, PublicBaseURL: testPublicBaseURL, APIDelay: options.apiDelay, Handler: options.primary})
 	backendB := jmapbackend.Start(t, jmapbackend.Options{Name: "b", TLSConfig: backendTLS, RequireProxyProtocol: true, PublicBaseURL: "https://other.example.test"})
 
 	attributes := options.attributes
@@ -372,6 +375,17 @@ func startHarness(t *testing.T, options harnessOptions) *harness {
 	}
 	if options.settings != nil {
 		options.settings(&settings)
+	}
+
+	var selector ServiceSelector
+
+	if options.service != nil {
+		server := jmapbackend.Start(t, jmapbackend.Options{Name: "s", TLSConfig: backendTLS, RequireProxyProtocol: true, Handler: options.service})
+		selector = fakeSelector{backend: harnessBackend("submission-1", "", server.Address(), certificate.caFile)}
+		timeout := cmp.Or(settings.Timeouts.BackendResponseHeader, config.NewDuration(5*time.Second))
+		settings.Services = map[string]config.JMAPServiceConfig{"submission": {
+			BackendPool: "submission", Capabilities: []string{capabilitySubmission}, DataTypes: []string{"Identity", "EmailSubmission"}, Timeout: timeout,
+		}}
 	}
 
 	h := &harness{
@@ -407,6 +421,7 @@ func startHarness(t *testing.T, options harnessOptions) *harness {
 		RoutingResolver:       mustResolver(t),
 		PlacementService:      h.placer,
 		LocalSessions:         h.sessions,
+		ServiceSelector:       selector,
 		Observability:         h.events,
 	})
 	if err != nil {
@@ -417,6 +432,16 @@ func startHarness(t *testing.T, options harnessOptions) *harness {
 	h.address = h.serveFrontend(certificate)
 
 	return h
+}
+
+// fakeSelector knows one backend for every service pool.
+type fakeSelector struct {
+	backend backend.Backend
+}
+
+// SelectInPool returns the one backend.
+func (s fakeSelector) SelectInPool(context.Context, backend.SelectionRequest) (backend.Backend, error) {
+	return s.backend, nil
 }
 
 // harnessBackend describes one fake JMAP backend as a director backend entry.

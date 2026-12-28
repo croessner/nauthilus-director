@@ -235,6 +235,8 @@ type jmapProcessFixture struct {
 	authority  *jmapFakeAuthority
 	backendA   *jmapbackend.Server
 	backendB   *jmapbackend.Server
+	service    *jmapbackend.Server
+	joined     string // address of the listener with a service
 	ctl        string
 }
 
@@ -248,6 +250,7 @@ func TestServerBinaryPublicJMAPProxyFlow(t *testing.T) {
 	exerciseJMAPRefusals(t, fixture)
 	exerciseJMAPLocalHealthProbe(t, fixture)
 	exerciseJMAPEventStreamKick(t, fixture)
+	exerciseJMAPServices(t, fixture)
 	exerciseJMAPBackendHealthAndMetrics(t, fixture)
 
 	stopDirectorProcess(t, fixture.process)
@@ -266,7 +269,9 @@ func startJMAPProcess(t *testing.T) jmapProcessFixture {
 	backendTLS := &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12}
 	backendA := jmapbackend.Start(t, jmapbackend.Options{Name: "a", TLSConfig: backendTLS, RequireProxyProtocol: true, PublicBaseURL: e2eJMAPPublicBaseURL})
 	backendB := jmapbackend.Start(t, jmapbackend.Options{Name: "b", TLSConfig: backendTLS, RequireProxyProtocol: true, PublicBaseURL: e2eJMAPPublicBaseURL})
+	service := jmapbackend.Start(t, jmapbackend.Options{Name: "s", TLSConfig: backendTLS, RequireProxyProtocol: true, Handler: http.HandlerFunc(serveJMAPSubmission)})
 	jmapAddress := loopbackAddress(t)
+	joinedAddress := loopbackAddress(t)
 	controlAddress := loopbackAddress(t)
 
 	configPath := writeJMAPProcessConfig(t, jmapProcessConfigOptions{
@@ -279,6 +284,8 @@ func startJMAPProcess(t *testing.T) jmapProcessFixture {
 		KeyPath:        keyPath,
 		BackendA:       backendA.Address(),
 		BackendB:       backendB.Address(),
+		JoinedAddress:  joinedAddress,
+		Service:        service.Address(),
 	})
 
 	process := startDirectorProcess(t, binary, configPath)
@@ -302,6 +309,8 @@ func startJMAPProcess(t *testing.T) jmapProcessFixture {
 		authority:  authority,
 		backendA:   backendA,
 		backendB:   backendB,
+		service:    service,
+		joined:     joinedAddress,
 		ctl:        ctl,
 	}
 }
@@ -317,6 +326,8 @@ type jmapProcessConfigOptions struct {
 	KeyPath        string
 	BackendA       string
 	BackendB       string
+	JoinedAddress  string
+	Service        string
 }
 
 // writeJMAPProcessConfig writes a config with only the JMAP listener, pool and backends.
@@ -408,13 +419,38 @@ director:
               client_secret_file: %q
         event_source:
           heartbeat_interval: 200ms
+    jmap-joined:
+      protocol: jmap
+      service_name: jmap-joined
+      network: tcp
+      address: %q
+      authority: default
+      backend_pool: jmap-default
+      proxy_protocol:
+        enabled: true
+        trusted_cidrs: ["127.0.0.0/8"]
+      tls:
+        mode: implicit
+        cert: %q
+        key: %q
+        min_tls_version: TLS1.2
+      jmap:
+        services:
+          submission:
+            backend_pool: jmap-submission
+            capabilities: ["urn:ietf:params:jmap:submission"]
+            data_types: [Identity, EmailSubmission]
   backend_pools:
+    jmap-submission:
+      protocol: jmap
+      selector: rendezvous_hash
+      backends: [submission-jmap]
     jmap-default:
       protocol: jmap
       selector: rendezvous_hash
       backends: [mailstore-a-jmap, mailstore-b-jmap]
   backends:
-%s%s`,
+%s%s%s`,
 		options.ControlAddress,
 		processControlAuthYAML(t),
 		e2eProcessKeyPrefix,
@@ -439,8 +475,12 @@ director:
 		e2eJMAPScope,
 		e2eJMAPIntrospectionID,
 		writeProcessSecretFile(t, e2eJMAPIntrospectionPW),
+		options.JoinedAddress,
+		options.CertPath,
+		options.KeyPath,
 		jmapBackendYAML(e2eJMAPBackendA, e2eJMAPShardA, options.BackendA, options.CertPath),
 		jmapBackendYAML(e2eJMAPBackendB, e2eJMAPShardB, options.BackendB, options.CertPath),
+		jmapBackendYAML("submission-jmap", "submission", options.Service, options.CertPath),
 	)
 
 	path := filepath.Join(t.TempDir(), "nauthilus-director.yml")
@@ -548,6 +588,53 @@ func bearerAuth(token string) func(*http.Request) {
 // url returns the public JMAP URL for a path.
 func (f jmapProcessFixture) url(path string) string {
 	return "https://" + f.address + path
+}
+
+// serveJMAPSubmission is a product that owns submission and nothing else.
+func serveJMAPSubmission(writer http.ResponseWriter, request *http.Request) {
+	switch request.URL.Path {
+	case "/.well-known/jmap":
+		_, _ = io.WriteString(writer, `{"capabilities":{"urn:ietf:params:jmap:submission":{}},"accounts":{}}`)
+	case "/jmap/api/":
+		_, _ = io.WriteString(writer, `{"methodResponses":[["Identity/get",{"list":[]},"0"]],"createdIds":{},"sessionState":"other"}`)
+	case "/jmap/eventsource/":
+		writer.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(writer, "event: state\nid: 1\ndata: {\"changed\":{\"A\":{\"EmailSubmission\":\"s1\"}}}\n\n")
+		_ = http.NewResponseController(writer).Flush()
+
+		<-request.Context().Done()
+	}
+}
+
+// exerciseJMAPServices proves that one listener joins the mail store and another product.
+func exerciseJMAPServices(t *testing.T, f jmapProcessFixture) {
+	t.Helper()
+
+	client := f.jmapClient(t, e2eJMAPClientA)
+	authorize := basicAuth(e2eJMAPAccount, e2eJMAPPassword)
+	base := "https://" + f.joined
+
+	status, _, body := jmapDo(t, client, http.MethodGet, base+"/.well-known/jmap", "", authorize)
+	if status != http.StatusOK || !strings.Contains(body, `"urn:ietf:params:jmap:submission":{}`) || !strings.Contains(body, `"state":"fixture-state"`) {
+		t.Fatalf("joined session = %d %s", status, body)
+	}
+
+	status, _, body = jmapDo(t, client, http.MethodPost, base+"/jmap/api/",
+		`{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:submission"],"methodCalls":[["Identity/get",{},"0"]]}`, authorize)
+	if status != http.StatusOK || !strings.Contains(body, `["Identity/get",{"list":[]},"0"]`) || !strings.Contains(body, `"sessionState":"fixture-state"`) {
+		t.Fatalf("divided request = %d %s", status, body)
+	}
+
+	seen, err := f.service.LastRequest("/jmap/api/")
+	if err != nil || !strings.HasPrefix(seen.ClientAddress, e2eJMAPClientA+":") || seen.Authorization == "" {
+		t.Fatalf("service saw %+v, %v", seen, err)
+	}
+
+	// closeafter=state ends the stream with the first event, which here is the service's.
+	status, _, body = jmapDo(t, client, http.MethodGet, base+"/jmap/eventsource/?types=*&closeafter=state&ping=0", "", authorize)
+	if status != http.StatusOK || !strings.Contains(body, `"EmailSubmission":"s1"`) {
+		t.Fatalf("joined stream = %d %s", status, body)
+	}
 }
 
 // exerciseJMAPBasicSessionAndClientAddress proves Basic auth, routing and the PROXY chain.

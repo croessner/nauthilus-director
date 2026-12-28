@@ -17,6 +17,7 @@
 package jmap
 
 import (
+	"cmp"
 	"context"
 	"strconv"
 	"sync"
@@ -73,6 +74,9 @@ type requestRecord struct {
 	routingSource     string
 	backendIdentifier string
 	backendStatus     int
+	pool              string // of a service, else empty
+	notSent           bool   // no backend can have received the request
+	tooLarge          bool   // a service does not take a request of this size
 
 	mu     sync.Mutex
 	reason string
@@ -121,6 +125,20 @@ func (r *requestRecord) reasonClass() string {
 	return r.reason
 }
 
+// failure returns the stored failure reason, or nothing.
+func (r *requestRecord) failure() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	return r.reason
+}
+
+// adopt takes over where a request derived from this one went.
+func (r *requestRecord) adopt(derived *requestRecord) {
+	r.shardTag, r.routingSource = derived.shardTag, derived.routingSource
+	r.backendIdentifier, r.backendStatus = derived.backendIdentifier, derived.backendStatus
+}
+
 // recordRequest emits one jmap.request event without credentials, paths or account names.
 func (h *Handler) recordRequest(ctx context.Context, record *requestRecord, status int) {
 	reason := record.reasonClass()
@@ -129,7 +147,7 @@ func (h *Handler) recordRequest(ctx context.Context, record *requestRecord, stat
 	labels := map[string]string{
 		fieldProtocol:    Protocol,
 		fieldListener:    h.config.ListenerName,
-		fieldBackendPool: h.config.BackendPool,
+		fieldBackendPool: cmp.Or(record.pool, h.config.BackendPool),
 		fieldOperation:   string(record.endpoint),
 		fieldStatusClass: statusClass,
 		fieldResult:      string(record.auth),

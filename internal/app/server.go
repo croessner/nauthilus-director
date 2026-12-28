@@ -294,12 +294,18 @@ func provideListenerManager(
 	options runtimeOptions,
 	resolver routing.RoutingResolver,
 	store *state.RedisSessionStore,
+	registry *backend.StaticRegistry,
 	selector *backend.RuntimeSelector,
 	placementService *placement.Service,
 	userHolds *runtimectl.UserHoldService,
 	localSessions *runtimectl.LocalSessionRegistry,
 	recorder observability.Recorder,
 ) (*listener.Manager, error) {
+	services, err := backend.NewPoolSelector(registry, selector)
+	if err != nil {
+		return nil, err
+	}
+
 	return listener.NewManagerWithConfig(
 		cfg,
 		listener.WithLocalSessionRegistry(localSessions),
@@ -314,6 +320,7 @@ func provideListenerManager(
 			userHolds,
 			recorder,
 			options.Version,
+			services,
 		)),
 	)
 }
@@ -650,6 +657,7 @@ func sessionHandlerFactory(
 	placementGate runtimectl.PlacementGate,
 	recorder observability.Recorder,
 	processVersion string,
+	services jmap.ServiceSelector,
 ) listener.SessionHandlerFactory {
 	return func(options listener.SessionOptions) listener.SessionHandler {
 		switch strings.ToLower(strings.TrimSpace(options.Config.Protocol)) {
@@ -662,7 +670,7 @@ func sessionHandlerFactory(
 		case protocolPOP3:
 			return pop3SessionHandler(options, resolver, placementService, retentionTTL, placementGate, processVersion)
 		case protocolJMAP:
-			return jmapSessionHandler(options, resolver, placementService, retentionTTL, placementGate)
+			return jmapSessionHandler(options, resolver, placementService, retentionTTL, placementGate, services)
 		default:
 			return unsupportedProtocolHandler{protocol: options.Config.Protocol}
 		}
@@ -988,6 +996,7 @@ func jmapSessionHandler(
 	placementService *placement.Service,
 	retentionTTL time.Duration,
 	placementGate runtimectl.PlacementGate,
+	services jmap.ServiceSelector,
 ) listener.SessionHandler {
 	var settings config.JMAPListenerConfig
 	if options.Config.JMAP != nil {
@@ -1021,6 +1030,7 @@ func jmapSessionHandler(
 		PlacementService:      placer,
 		PlacementGate:         placementGate,
 		LocalSessions:         options.LocalSessions,
+		ServiceSelector:       services,
 		Observability:         options.Observability,
 	})
 	if err != nil {

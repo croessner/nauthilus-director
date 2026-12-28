@@ -70,6 +70,13 @@ func (h *Handler) serveRequest(writer http.ResponseWriter, request *http.Request
 		return
 	}
 
+	call := &clientCall{writer: responseWriter, request: request, record: record, who: who}
+	defer call.release()
+
+	if h.serveServices(call) {
+		return
+	}
+
 	lease, ok := h.routeAndPlace(responseWriter, request, record, target, who)
 	if !ok {
 		return

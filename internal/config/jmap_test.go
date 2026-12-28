@@ -20,6 +20,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -202,6 +203,74 @@ func TestJMAPListenerValidationRejectsUnsafePolicy(t *testing.T) {
 	}
 }
 
+// jmapServiceTestConfig returns the JMAP test config with a submission service.
+func jmapServiceTestConfig(mutate func(*Config, *JMAPServiceConfig)) Config {
+	cfg := jmapTestConfig()
+	cfg.Director.BackendPools["jmap-submission"] = BackendPoolConfig{Protocol: "jmap", Selector: "rendezvous_hash", Backends: []string{"submission-a", "submission-b"}}
+
+	for _, name := range []string{"submission-a", "submission-b"} {
+		member := cfg.Director.Backends["mailstore-a-jmap"]
+		member.ShardTag, member.BackendNode = "submission", name
+		cfg.Director.Backends[name] = member
+	}
+
+	service := JMAPServiceConfig{
+		BackendPool:  "jmap-submission",
+		Capabilities: []string{"urn:ietf:params:jmap:submission"},
+		DataTypes:    []string{"Identity", "EmailSubmission"},
+	}
+	mutate(&cfg, &service)
+
+	return updateJMAPListener(cfg, func(entry *ListenerConfig) {
+		entry.JMAP.Services = map[string]JMAPServiceConfig{"submission": service}
+	}).Normalize()
+}
+
+// TestJMAPServicesValidate gives every name one owner and every service an unsharded pool.
+func TestJMAPServicesValidate(t *testing.T) {
+	cfg := jmapServiceTestConfig(func(*Config, *JMAPServiceConfig) {})
+	if err := NewLoader().Validate(cfg); err != nil {
+		t.Fatalf("Validate returned error: %v", err)
+	}
+
+	if timeout := cfg.Director.Listeners["jmap"].JMAP.Services["submission"].Timeout.Std(); timeout != 5*time.Minute {
+		t.Fatalf("default timeout = %s", timeout)
+	}
+
+	const path = "director.listeners.jmap.jmap.services.submission."
+
+	for want, mutate := range map[string]func(*Config, *JMAPServiceConfig){
+		path + "capabilities is required":                                  func(_ *Config, s *JMAPServiceConfig) { s.Capabilities = nil },
+		path + "data_types is required":                                    func(_ *Config, s *JMAPServiceConfig) { s.DataTypes = nil },
+		path + "data_types must contain Identity and EmailSubmission":      func(_ *Config, s *JMAPServiceConfig) { s.DataTypes = []string{"Identity"} },
+		path + "data_types must name JMAP data types without a method":     func(_ *Config, s *JMAPServiceConfig) { s.DataTypes = []string{"Identity/get"} },
+		path + "data_types names Blob, which belongs to the listener's":    func(_ *Config, s *JMAPServiceConfig) { s.DataTypes = []string{"Blob"} },
+		path + "capabilities names urn:ietf:params:jmap:core":              func(_ *Config, s *JMAPServiceConfig) { s.Capabilities = []string{jmapCapabilityCore} },
+		path + "capabilities must contain urn:ietf:params:jmap:submission": func(_ *Config, s *JMAPServiceConfig) { s.Capabilities = []string{"urn:example:other"} },
+		path + "timeout must be":                                      func(_ *Config, s *JMAPServiceConfig) { s.Timeout = -1 },
+		path + "backend_pool references unknown pool":                 func(_ *Config, s *JMAPServiceConfig) { s.BackendPool = "nowhere" },
+		path + "backend_pool references pool with different protocol": func(_ *Config, s *JMAPServiceConfig) { s.BackendPool = "imap-default" },
+		path + "backend_pool must differ from the listener's pool":    func(_ *Config, s *JMAPServiceConfig) { s.BackendPool = "jmap-default" },
+		path + "backend_pool shares backend mailstore-a-jmap": func(c *Config, _ *JMAPServiceConfig) {
+			pool := c.Director.BackendPools["jmap-submission"]
+			pool.Backends = append(slices.Clone(pool.Backends), "mailstore-a-jmap")
+			c.Director.BackendPools["jmap-submission"] = pool
+		},
+		path + "backend_pool references backends with different shard_tag": func(c *Config, _ *JMAPServiceConfig) {
+			member := c.Director.Backends["submission-b"]
+			member.ShardTag = "other"
+			c.Director.Backends["submission-b"] = member
+		},
+	} {
+		expectValidationError(t, jmapServiceTestConfig(mutate), want)
+	}
+
+	services := cfg.Director.Listeners["jmap"].JMAP.Services
+	services[""] = services["submission"]
+
+	expectValidationError(t, cfg, "services names must consist of")
+}
+
 // TestJMAPSubconfigRejectedOnOtherListeners keeps JMAP policy scoped to JMAP listeners.
 func TestJMAPSubconfigRejectedOnOtherListeners(t *testing.T) {
 	cfg := jmapTestConfig()
@@ -305,12 +374,36 @@ func TestJMAPListenerLoadsFromYAML(t *testing.T) {
           missing_shard: unavailable
         limits:
           max_upload_body_bytes: 1048576
+        services:
+          submission:
+            backend_pool: jmap-submission
+            capabilities: ["urn:ietf:params:jmap:submission"]
+            data_types: [Identity, EmailSubmission]
+            timeout: 7m
   backend_pools:
     jmap-default:
       protocol: jmap
       selector: rendezvous_hash
       backends: [mailstore-a-jmap]
+    jmap-submission:
+      protocol: jmap
+      selector: rendezvous_hash
+      backends: [submission-1]
   backends:
+    submission-1:
+      protocol: jmap
+      shard_tag: submission
+      backend_node: submission-1-node
+      address: "127.0.0.1:9444"
+      weight: 100
+      max_connections: 1000
+      maintenance: disabled
+      tls:
+        mode: implicit
+        server_name: submission.example.org
+        min_tls_version: TLS1.2
+      auth:
+        mode: none
     mailstore-a-jmap:
       protocol: jmap
       shard_tag: mailstore-a
@@ -342,6 +435,10 @@ func TestJMAPListenerLoadsFromYAML(t *testing.T) {
 	jmap := snapshot.Config.Director.Listeners["jmap"].JMAP
 	if jmap == nil || jmap.Routing.MissingShard != JMAPMissingShardUnavailable || jmap.Auth.Cache.MaxEntries != 500 {
 		t.Fatalf("decoded jmap config = %+v", jmap)
+	}
+
+	if service := jmap.Services["submission"]; service.Timeout.Std() != 7*time.Minute || len(service.DataTypes) != 2 {
+		t.Fatalf("decoded service = %+v", service)
 	}
 
 	if jmap.Limits.MaxRequestBodyBytes != 10*1024*1024 || jmap.Limits.MaxUploadBodyBytes != 1048576 {

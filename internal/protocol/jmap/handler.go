@@ -19,7 +19,9 @@
 //
 // The package authenticates every HTTP request through Nauthilus, routes it strictly by the
 // authenticated account, holds director placement state for the request or event-stream lifetime
-// and forwards it unchanged to the selected JMAP backend. It never interprets JMAP method calls.
+// and forwards it unchanged to the selected JMAP backend. Only a listener with services reads JMAP
+// itself: it gives each method call to the product that owns its data type and joins the sessions,
+// the responses and the event streams of the products.
 package jmap
 
 import (
@@ -74,6 +76,7 @@ type Config struct {
 	PlacementService      placement.RequestPlacer
 	PlacementGate         runtimectl.PlacementGate
 	LocalSessions         *runtimectl.LocalSessionRegistry
+	ServiceSelector       ServiceSelector
 	BackendDialer         BackendDialer
 	Observability         observability.Recorder
 }
@@ -84,8 +87,13 @@ type Handler struct {
 	config     Config
 	auth       *authenticator
 	transports *transportFactory
-	proxy      *httputil.ReverseProxy
-	recorder   observability.Recorder
+	services   *serviceSet
+	budget     memoryBudget // for requests and sessions
+	// answers is a budget of its own, because a slow service keeps its requests for long, and that
+	// must not refuse anyone a session or a request to the mail store.
+	answers  memoryBudget
+	proxy    *httputil.ReverseProxy
+	recorder observability.Recorder
 
 	serving  sync.WaitGroup
 	mu       sync.Mutex
@@ -103,9 +111,15 @@ func NewHandler(cfg Config) (*Handler, error) {
 		return nil, err
 	}
 
+	services, err := newServiceSet(cfg)
+	if err != nil {
+		return nil, err
+	}
+
 	handler := &Handler{
 		config:     cfg,
 		auth:       auth,
+		services:   services,
 		transports: newTransportFactory(cfg),
 		recorder:   observability.NormalizeRecorder(cfg.Observability),
 		conns:      map[net.Conn]*downstreamConn{},

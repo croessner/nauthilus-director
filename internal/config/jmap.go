@@ -17,7 +17,10 @@
 package config
 
 import (
+	"maps"
 	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -44,10 +47,14 @@ const (
 	jmapDefaultBackendResponseHeader = 2 * time.Minute
 	jmapDefaultRequestLeaseTTL       = 2 * time.Minute
 	jmapDefaultHeartbeatInterval     = 30 * time.Second
+	jmapDefaultServiceTimeout        = 5 * time.Minute
 	jmapMaxCacheTTL                  = 10 * time.Minute
 	jmapMaxPrivateKeyFileBytes       = 64 * 1024
 	jmapPathWellKnown                = "/.well-known/jmap"
 	jmapPathPrefix                   = "/jmap/"
+	jmapListenerPoolOwner            = "the listener's pool"
+	jmapCapabilityCore               = "urn:ietf:params:jmap:core"
+	jmapCapabilitySubmission         = "urn:ietf:params:jmap:submission"
 )
 
 // JMAPListenerConfig configures one user-facing JMAP reverse-proxy listener.
@@ -60,6 +67,16 @@ type JMAPListenerConfig struct {
 	Timeouts      JMAPTimeoutsConfig    `mapstructure:"timeouts" yaml:"timeouts"`
 	Placement     JMAPPlacementConfig   `mapstructure:"placement" yaml:"placement"`
 	EventSource   JMAPEventSourceConfig `mapstructure:"event_source" yaml:"event_source"`
+	// Services names the products besides the listener's own pool that own part of the JMAP surface.
+	Services map[string]JMAPServiceConfig `mapstructure:"services" yaml:"services,omitempty"`
+}
+
+// JMAPServiceConfig gives the capabilities and data types of one JMAP listener to another product.
+type JMAPServiceConfig struct {
+	BackendPool  string   `mapstructure:"backend_pool" yaml:"backend_pool"`
+	Capabilities []string `mapstructure:"capabilities" yaml:"capabilities"`
+	DataTypes    []string `mapstructure:"data_types" yaml:"data_types"`
+	Timeout      Duration `mapstructure:"timeout" yaml:"timeout"`
 }
 
 // JMAPAuthConfig selects the HTTP authentication schemes accepted by one JMAP listener.
@@ -153,7 +170,39 @@ func (j JMAPListenerConfig) Normalize() JMAPListenerConfig {
 		j.EventSource.HeartbeatInterval = NewDuration(jmapDefaultHeartbeatInterval)
 	}
 
+	if len(j.Services) > 0 {
+		services := make(map[string]JMAPServiceConfig, len(j.Services))
+		for name, service := range j.Services {
+			services[name] = service.normalize()
+		}
+
+		j.Services = services
+	}
+
 	return j
+}
+
+// normalize applies JMAP service defaults.
+func (s JMAPServiceConfig) normalize() JMAPServiceConfig {
+	s.BackendPool = strings.TrimSpace(s.BackendPool)
+	s.Capabilities = trimmedValues(s.Capabilities)
+	s.DataTypes = trimmedValues(s.DataTypes)
+
+	if s.Timeout == 0 {
+		s.Timeout = NewDuration(jmapDefaultServiceTimeout)
+	}
+
+	return s
+}
+
+// trimmedValues returns a detached copy without surrounding white space.
+func trimmedValues(values []string) []string {
+	trimmed := make([]string, 0, len(values))
+	for _, value := range values {
+		trimmed = append(trimmed, strings.TrimSpace(value))
+	}
+
+	return trimmed
 }
 
 // normalize applies JMAP authentication defaults.
@@ -367,6 +416,113 @@ func validateJMAPLimits(path string, limits JMAPLimitsConfig, problems *[]string
 
 	if limits.MaxUploadBodyBytes <= 0 {
 		addProblem(problems, path+".max_upload_body_bytes must be positive")
+	}
+}
+
+// jmapServiceNamePattern keeps service names usable in configuration paths and event IDs.
+var jmapServiceNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// validateJMAPServices gives every capability and data type exactly one owner and every service an
+// unsharded pool of its own.
+func validateJMAPServices(path string, listener ListenerConfig, director DirectorConfig, problems *[]string) {
+	if listener.JMAP == nil {
+		return
+	}
+
+	capabilities := map[string]string{jmapCapabilityCore: jmapListenerPoolOwner}
+	types := map[string]string{"Core": jmapListenerPoolOwner, "Blob": jmapListenerPoolOwner, "PushSubscription": jmapListenerPoolOwner}
+
+	for _, name := range slices.Sorted(maps.Keys(listener.JMAP.Services)) {
+		service := listener.JMAP.Services[name]
+		servicePath := path + "." + name
+
+		claimJMAPNames(servicePath+".capabilities", name, service.Capabilities, capabilities, problems)
+		claimJMAPNames(servicePath+".data_types", name, service.DataTypes, types, problems)
+		requirePositiveDuration(servicePath+".timeout", service.Timeout, problems)
+
+		for _, dataType := range service.DataTypes {
+			if strings.ContainsAny(dataType, "/,*") {
+				addProblem(problems, servicePath+".data_types must name JMAP data types without a method")
+			}
+		}
+
+		if !jmapServiceNamePattern.MatchString(name) {
+			addProblem(problems, path+" names must consist of 1 to 64 letters, digits, - and _")
+		}
+
+		validateJMAPSubmissionOwner(servicePath, service, problems)
+
+		if service.BackendPool == listener.BackendPool {
+			addProblem(problems, servicePath+".backend_pool must differ from the listener's pool")
+		}
+
+		for _, identifier := range director.BackendPools[service.BackendPool].Backends {
+			if service.BackendPool != listener.BackendPool && slices.Contains(director.BackendPools[listener.BackendPool].Backends, identifier) {
+				addProblem(problems, servicePath+".backend_pool shares backend "+identifier+" with the listener's pool")
+			}
+		}
+
+		validateJMAPServicePool(servicePath+".backend_pool", service.BackendPool, director, problems)
+	}
+}
+
+// validateJMAPSubmissionOwner keeps the submission capability and its data types together.
+func validateJMAPSubmissionOwner(path string, service JMAPServiceConfig, problems *[]string) {
+	capability := slices.Contains(service.Capabilities, jmapCapabilitySubmission)
+	identity, submission := slices.Contains(service.DataTypes, "Identity"), slices.Contains(service.DataTypes, "EmailSubmission")
+
+	if capability && (!identity || !submission) {
+		addProblem(problems, path+".data_types must contain Identity and EmailSubmission, the types of the submission capability")
+	}
+
+	if !capability && (identity || submission) {
+		addProblem(problems, path+".capabilities must contain "+jmapCapabilitySubmission+", the capability of Identity and EmailSubmission")
+	}
+}
+
+// claimJMAPNames records the owner of each name and refuses empty lists and second owners.
+func claimJMAPNames(path string, owner string, names []string, owners map[string]string, problems *[]string) {
+	if len(names) == 0 {
+		addProblem(problems, path+" is required")
+	}
+
+	for _, name := range names {
+		if name == "" {
+			addProblem(problems, path+" must not contain empty values")
+
+			continue
+		}
+
+		if other, taken := owners[name]; taken {
+			addProblem(problems, path+" names "+name+", which belongs to "+other)
+
+			continue
+		}
+
+		owners[name] = owner
+	}
+}
+
+// validateJMAPServicePool requires a JMAP pool whose backends all serve every account.
+func validateJMAPServicePool(path string, name string, director DirectorConfig, problems *[]string) {
+	pool, ok := director.BackendPools[name]
+	if !ok {
+		addProblem(problems, path+" references unknown pool "+name)
+
+		return
+	}
+
+	if !strings.EqualFold(strings.TrimSpace(pool.Protocol), protocolJMAP) {
+		addProblem(problems, path+" references pool with different protocol "+name)
+	}
+
+	shards := map[string]struct{}{}
+	for _, identifier := range pool.Backends {
+		shards[strings.TrimSpace(director.Backends[identifier].ShardTag)] = struct{}{}
+	}
+
+	if len(shards) > 1 {
+		addProblem(problems, path+" references backends with different shard_tag values; a service has no shards")
 	}
 }
 

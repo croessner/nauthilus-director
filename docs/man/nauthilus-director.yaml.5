@@ -976,8 +976,7 @@ requires verified backend TLS and an explicit allowed-mechanism list.
 JMAP listener entries use the protocol value
 .BR jmap .
 A JMAP listener is an HTTPS reverse proxy for JMAP-to-JMAP routing only.
-It never translates JMAP into another mail protocol and never interprets JMAP
-method calls.
+It never translates JMAP into another mail protocol.
 The Director ships no default JMAP listener; a deployment adds one explicitly.
 .PP
 A JMAP listener requires
@@ -1160,6 +1159,23 @@ Kick, drain and move control actions end the stream at the next heartbeat,
 local runtime closes end it at once.
 Default:
 .BR 30s .
+.TP
+.B services.<name>
+A product besides the listener's own pool that owns part of JMAP, such as a mail
+transport that owns submission.
+.B backend_pool
+names its pool, whose backends share one
+.B shard_tag
+and serve every account;
+.B capabilities
+and
+.B data_types
+name what it owns, each with one owner;
+.B timeout
+bounds one API request (default 5m).
+Only with services does the Director read JMAP method calls: it sends each call
+to its owner and joins sessions, responses and event streams.
+Default: none.
 .PP
 Only these paths are proxied:
 .BR /.well-known/jmap ,

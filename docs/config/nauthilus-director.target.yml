@@ -812,6 +812,14 @@ director:
           request_lease_ttl: 2m
         event_source:
           heartbeat_interval: 30s
+        # Products besides the mail store that own part of JMAP. All backends of a
+        # service pool share one shard_tag and serve every account.
+        # services:
+        #   submission:
+        #     backend_pool: jmap-submission
+        #     capabilities: ["urn:ietf:params:jmap:submission"]
+        #     data_types: [Identity, EmailSubmission]
+        #     timeout: 5m
 
   routing:
     default_selector: rendezvous_hash

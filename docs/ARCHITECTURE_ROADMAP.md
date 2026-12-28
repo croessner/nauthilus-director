@@ -904,8 +904,7 @@ Sieve script contents, script names and command bodies should not be logged or u
 ## 13a. JMAP design
 
 JMAP support is JMAP-to-JMAP routing only. The director never translates
-between JMAP and IMAP, POP3, LMTP or ManageSieve, never interprets JMAP method
-calls, never rewrites the JMAP session resource and never aggregates accounts
+between JMAP and IMAP, POP3, LMTP or ManageSieve and never aggregates accounts
 across backends. Operator documentation lives in `docs/operations/jmap.md`;
 the implementation specification is
 `docs/specs/implementation/M9_JMAP_PROXY_SPEC.md`.
@@ -989,6 +988,13 @@ HTTPS `GET /jmap/healthz`, with the PROXY header when enabled; deep checks are
 not supported. Each request emits one `jmap.request` event and the bounded
 `nauthilus_director_jmap_requests_total` and
 `nauthilus_director_jmap_request_duration_seconds` metrics.
+
+Services. `jmap.services` gives capabilities and data types of a listener to
+other products than the mail store, such as submission to a mail transport. Only
+then does the director read JMAP: it divides a request by the owner of each
+method call, joins the sessions, responses and event streams, and never repeats
+a part. The design is
+`docs/specs/implementation/M9_JMAP_SERVICES_FOLLOWUP.md`.
 
 Non-goals: JMAP over WebSocket (RFC 8887), CORS handling for cross-origin
 browser clients, session resource URL rewriting, JMAP push subscription
