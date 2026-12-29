@@ -18,8 +18,11 @@ package jmap
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
 	"maps"
+	"slices"
+	"strings"
 )
 
 // A push subscription exists at the lead and, with the same ID, at each service that shares the type, whatever types the
@@ -32,37 +35,6 @@ const memberServerKey = "applicationServerKey"
 // tells reports whether a service sends news of a type.
 func (s *serviceSet) tells(owner *service, dataType string) bool {
 	return s.byDataType[dataType] == owner || owner != nil && owner.shares(dataType)
-}
-
-// getSubscriptions answers with the subscriptions of the lead. They end when the first product ends them.
-func (j *jointCall) getSubscriptions() invocation {
-	out, failure := j.askWith(nil, j.args)
-	if failure != nil {
-		return *failure
-	}
-
-	all := &objects{byID: map[string]document{}}
-	all.add(out[memberList])
-
-	for _, owner := range j.sharers {
-		part, failure := j.follow(owner, j.args)
-		if failure != nil {
-			continue
-		}
-
-		theirs := &objects{byID: map[string]document{}}
-		theirs.add(part[memberList])
-
-		for id, object := range theirs.byID {
-			if have := all.byID[id]; have != nil && have[memberExpires] != nil {
-				have[memberExpires] = earliest(have[memberExpires], object[memberExpires])
-			}
-		}
-	}
-
-	out.put(memberList, all.list())
-
-	return j.reply(out)
 }
 
 // follow asks a service for something that the client gets an answer to without it as well.
@@ -82,6 +54,12 @@ func (j *jointCall) setSubscriptions() invocation {
 		return *failure
 	}
 
+	j.patches = j.args.member(memberUpdate).resolved(out.member(memberCreated))
+
+	if len(out.member(memberCreated)) > 0 {
+		j.handler.learnKeys(j.dividedRequest.call, j.sharers)
+	}
+
 	for _, owner := range j.sharers {
 		args := j.subscriptionsAt(owner, out)
 		if len(args) == 0 {
@@ -95,6 +73,8 @@ func (j *jointCall) setSubscriptions() invocation {
 			if failure = j.catchUp(out, part); failure != nil {
 				return *failure
 			}
+
+			j.endLost(out, part)
 		}
 	}
 
@@ -103,10 +83,10 @@ func (j *jointCall) setSubscriptions() invocation {
 
 // catchUp changes at the lead what came along with the code of a service, because the lead refused all of it.
 func (j *jointCall) catchUp(out document, part document) *invocation {
-	patches, confirmed, update := j.args.member(memberUpdate), part.member(memberUpdated), document{}
+	confirmed, update := part.member(memberUpdated), document{}
 
 	for id := range confirmed {
-		if rest := withoutCode(patches.member(id)); j.refused[id] && len(rest) > 0 {
+		if rest := withoutCode(j.patches.member(id)); j.refused[id] && len(rest) > 0 {
 			update.put(id, rest)
 		}
 	}
@@ -147,6 +127,59 @@ func (j *jointCall) catchUp(out document, part document) *invocation {
 	return nil
 }
 
+// endLost ends what a client wants to last longer if the service does not have it, because it could not take it once or
+// gave up. The client then makes a new subscription, which the service gets as well.
+func (j *jointCall) endLost(out document, part document) {
+	lost, updated, refused := []string{}, out.member(memberUpdated), out.member(memberNotUpdated)
+
+	for id := range part.member(memberNotUpdated) {
+		patch := j.patches.member(id)
+		_, taken := updated[id]
+		_, hasCode := patch[memberVerification]
+
+		if taken && !hasCode && !isNull(patch[memberExpires]) && part.member(memberNotUpdated).member(id).text(memberType) == memberNotFound {
+			lost = append(lost, id)
+		}
+	}
+
+	if len(lost) == 0 {
+		return
+	}
+
+	args := document{}
+	args.put(memberDestroy, lost)
+
+	ended, failure := j.askWith(nil, args)
+	if failure != nil {
+		return // it goes on without the service
+	}
+
+	for _, id := range ended.texts(memberDestroyed) {
+		refused.put(id, map[string]string{memberType: memberNotFound})
+		delete(updated, id)
+	}
+
+	out.putOrNull(memberUpdated, updated)
+	out.putOrNull(memberNotUpdated, refused)
+}
+
+// resolved returns changes by the real IDs, also those of what the same call creates.
+func (d document) resolved(created document) document {
+	all := document{}
+
+	for id, patch := range d {
+		if name, isNew := strings.CutPrefix(id, "#"); isNew {
+			if id = created.member(name).text(memberID); id == "" {
+				continue
+			}
+		}
+
+		all[id] = patch
+	}
+
+	return all
+}
+
 // withoutCode is what a change does besides confirming the subscription.
 func withoutCode(patch document) document {
 	rest := maps.Clone(patch)
@@ -159,7 +192,7 @@ func withoutCode(patch document) document {
 func (j *jointCall) subscriptionsAt(owner *service, done document) document {
 	args := document{}
 
-	if create := j.createdAt(done.member(memberCreated)); len(create) > 0 && !owner.otherKey.Load() {
+	if create := j.createdAt(done.member(memberCreated)); len(create) > 0 && owner.pushKey.Load() != keyDiffers {
 		args.put(memberCreate, create)
 	}
 
@@ -195,10 +228,10 @@ func (j *jointCall) createdAt(created document) document {
 
 // updatedAt is what the lead has changed as well, without its own codes, and the changes with codes that are not its own.
 func (j *jointCall) updatedAt(changed document, refused document) document {
-	patches, update := j.args.member(memberUpdate), document{}
+	update := document{}
 
-	for id := range patches {
-		patch := patches.member(id)
+	for id := range j.patches {
+		patch := j.patches.member(id)
 		_, taken := changed[id]
 		_, hasCode := patch[memberVerification]
 
@@ -249,7 +282,7 @@ func (j *jointCall) adopt(out document, part document) {
 			// What the client asked for counts if the lead did not name another end.
 			asked := object[memberExpires]
 			if asked == nil {
-				asked = j.args.member(memberUpdate).member(id)[memberExpires]
+				asked = j.patches.member(id)[memberExpires]
 			}
 
 			object[memberExpires] = earliest(asked, expires)
@@ -267,6 +300,34 @@ func (j *jointCall) adopt(out document, part document) {
 	}
 }
 
+// How the push key of a service compares to that of the lead. At first it is not known.
+const (
+	keySame int32 = iota + 1
+	keyDiffers
+)
+
+// learnKeys reads the sessions of the lead and of services whose push keys were not compared yet.
+func (h *Handler) learnKeys(call *clientCall, owners []*service) {
+	owners = slices.DeleteFunc(slices.Clone(owners), func(owner *service) bool { return owner.pushKey.Load() != 0 })
+	if len(owners) == 0 {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(call.request.Context(), sessionServiceTimeout)
+	defer cancel()
+
+	got, record := newCapture(maxSessionBytes), call.subRecord()
+	record.endpoint = endpointSession
+
+	got.fill(func() { h.toLead(call, call.sessionRequest(ctx), record, got) })
+
+	if lead := readSession(got); lead != nil {
+		for index, own := range h.serviceSessions(call, owners) {
+			owners[index].compareKeys(lead, own)
+		}
+	}
+}
+
 // compareKeys notes whether a service names another key to push services than the lead. A program can subscribe with one
 // key only (RFC 9749), so nothing that such a service sends would arrive.
 func (s *service) compareKeys(lead document, own document) {
@@ -277,7 +338,12 @@ func (s *service) compareKeys(lead document, own document) {
 	theirs, ours := own.member(memberCapabilities).member(capabilityVAPID), lead.member(memberCapabilities).member(capabilityVAPID)
 	differs := theirs.text(memberServerKey) != ours.text(memberServerKey)
 
-	if s.otherKey.Swap(differs) != differs && differs {
+	now := keySame
+	if differs {
+		now = keyDiffers
+	}
+
+	if s.pushKey.Swap(now) != now && differs {
 		slog.Warn("jmap service has another push key than the mail store and gets no subscriptions", "service", s.name)
 	}
 }

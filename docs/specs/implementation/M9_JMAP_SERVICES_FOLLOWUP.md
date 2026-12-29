@@ -198,9 +198,9 @@ its capabilities; without that the call belongs to the primary.
 
 | Method | Joined response |
 | --- | --- |
-| `/get` | Objects by ID. Of one that several have, objects within it are united, and other properties are the first that is not null. `notFound` has what none has. |
+| `/get` | Objects by ID. Of one that several have, objects within it are united, and other properties are the first that is not null; a `name` equal to the ID counts only if there is no other. After `requestTooLarge` or `rateLimit` a product is asked for all that it shows, and by ID only for what no other product has. `notFound` has what none has. |
 | `/changes` | What happened to the joined object: one that another product still has is updated and not destroyed, one that another had before is updated and not created. For that the director asks all products for all changes, and which of them have the objects that came or went. More than `maxChanges`, or a product that gives only a part, is `cannotCalculateChanges`; so is a product that has the account now and did not before. |
-| `/query` | Every product gives its whole result, in several parts if it limits them. The director unites and sorts them and cuts the wanted part out. The state is a digest of the IDs in order. `canCalculateChanges` is false. Each product applies the filter to what it knows itself, and one that it does not know holds for none of its objects. Text is compared by `i;ascii-casemap`, `i;unicode-casemap` or `i;octet`; another `collation` is `unsupportedSort`. |
+| `/query` | Every product gives its whole result, in several parts if it limits them. The director unites and sorts them and cuts the wanted part out. The state is a digest of the IDs in order. `canCalculateChanges` is false. Each product applies the filter to what it knows itself, and one that it does not know holds for none of its objects. Text is compared by `i;ascii-casemap`, `i;unicode-casemap` or `i;octet`; another `collation` is `unsupportedSort`. The products do not learn of the order. |
 | `/queryChanges` | `cannotCalculateChanges` |
 | `/set` | `create` and `update` go to the first product, `destroy` to all. An object is destroyed if one product did so. |
 
@@ -228,12 +228,15 @@ service gets what the primary has done:
   change without the code.
 - `destroy` always.
 
-`expires` is the earliest of all products. A service that fails or takes longer than 10
-seconds changes nothing in the answer. `/get` shows the subscriptions of the primary;
-those that only the service has end by themselves.
+The answer names the earliest `expires` of all products. A service that fails or takes
+longer than 10 seconds changes nothing in the answer. If it answers `notFound` for a
+subscription that is to last longer, the primary ends it and the answer is `notFound`.
+`/get` goes to the primary alone; subscriptions that only the service has end by
+themselves.
 
 If the sessions name different values of `applicationServerKey`, the service gets no
-new subscriptions, and a warning is logged.
+new subscriptions, and a warning is logged. Before the first creation the director reads
+both sessions if no client has done so yet.
 
 ## Event Source
 

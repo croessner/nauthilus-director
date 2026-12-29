@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -76,6 +77,8 @@ const (
 	errorUnsupported     = "unsupportedFilter"
 	errorInvalidArgument = "invalidArguments"
 	errorNoAccount       = "accountNotFound"
+	errorRateLimit       = "rateLimit"
+	memberName           = "name"
 
 	jointStatePrefix = "nd1."
 )
@@ -103,8 +106,8 @@ func (s *serviceSet) sharersOf(method string, using []string) []*service {
 
 	switch dataType {
 	case typePushSubscription:
-		if verb != verbGet && verb != verbSet {
-			return nil
+		if verb != verbSet {
+			return nil // the lead knows them all
 		}
 	case typePrincipal, typeShareNotification:
 		if !slices.Contains([]string{verbGet, verbSet, verbQuery, verbChanges, verbQueryChanges}, verb) {
@@ -138,6 +141,7 @@ type jointCall struct {
 	call    invocation
 	args    document
 	sharers []*service
+	patches document        // the changes of subscriptions by their real IDs
 	refused map[string]bool // subscriptions whose codes the lead does not know
 }
 
@@ -194,10 +198,6 @@ func (j *jointCall) wrongReference() string {
 func (j *jointCall) answer() invocation {
 	dataType, verb, _ := strings.Cut(j.call.name, "/")
 	if dataType == typePushSubscription {
-		if verb == verbGet {
-			return j.getSubscriptions()
-		}
-
 		return j.setSubscriptions()
 	}
 
@@ -382,6 +382,11 @@ func (o *objects) add(list json.RawMessage) {
 	for _, object := range more {
 		id := object.text(memberID)
 		if have := o.byID[id]; have != nil {
+			// A name that only repeats the ID is none if another product knows more.
+			if name := object.text(memberName); name != "" && !strings.EqualFold(name, id) && strings.EqualFold(have.text(memberName), id) {
+				have[memberName] = object[memberName]
+			}
+
 			fill(have, object)
 
 			continue
@@ -443,11 +448,21 @@ func (j *jointCall) newStates() states {
 
 // get joins the objects that the products have.
 func (j *jointCall) get() invocation {
+	parts, failure := j.getParts()
+	if failure != nil {
+		return *failure
+	}
+
 	all, each := &objects{byID: map[string]document{}}, j.newStates()
 
 	var out document
 
-	failure := j.gather(func(*service, bool) document { return j.args }, func(owner *service, part document) {
+	for index, owner := range j.products() {
+		part := parts[index]
+		if part == nil {
+			continue
+		}
+
 		if out == nil {
 			out = part
 		}
@@ -455,16 +470,114 @@ func (j *jointCall) get() invocation {
 		all.add(part[memberList])
 
 		each[productName(owner)] = part.text(memberState)
-	})
-	if failure != nil {
-		return *failure
+	}
+
+	missing := out.texts(memberNotFound)
+	if asked := j.args.texts(memberIDs); len(asked) > 0 {
+		missing = asked
 	}
 
 	out.put(memberList, all.list())
-	out.put(memberNotFound, slices.DeleteFunc(append([]string{}, out.texts(memberNotFound)...), func(id string) bool { return all.byID[id] != nil }))
+	out.put(memberNotFound, slices.DeleteFunc(append([]string{}, missing...), func(id string) bool { return all.byID[id] != nil }))
 	out.put(memberState, each.String())
 
 	return j.reply(out)
+}
+
+// getParts returns the answer of each product, nothing for one without the account. A product may refuse to look for so
+// many objects that it does not know. Then it gets asked for those that no other product has.
+func (j *jointCall) getParts() ([]document, *invocation) {
+	products := j.products()
+	parts, refused := make([]document, len(products)), make([]*invocation, len(products))
+	missing := j.args.texts(memberIDs)
+
+	var none *invocation
+
+	found := false
+
+	for index, owner := range products {
+		part, failure := j.askWith(owner, j.args)
+
+		switch {
+		case failure == nil:
+			parts[index], found = part, true
+			missing = without(missing, part)
+		case kindOf(failure) == errorNoAccount:
+			none = failure
+		case len(missing) > 0 && slices.Contains([]string{errorRequestTooLarge, errorRateLimit}, kindOf(failure)):
+			refused[index] = failure
+		default:
+			return nil, failure
+		}
+	}
+
+	for index, failure := range refused {
+		if failure == nil {
+			continue
+		}
+
+		part, failure := j.getRest(products[index], &missing)
+		if failure != nil {
+			return nil, failure
+		}
+
+		parts[index], found = part, true
+	}
+
+	if !found {
+		return nil, none
+	}
+
+	return parts, nil
+}
+
+// getRest asks a product for the objects that it shows anyway, and by their IDs only for those that are still missing.
+func (j *jointCall) getRest(owner *service, missing *[]string) (document, *invocation) {
+	args := maps.Clone(j.args)
+	args.put(memberIDs, nil)
+
+	part, failure := j.askWith(owner, args)
+	if failure != nil {
+		return nil, failure
+	}
+
+	wanted := j.args.texts(memberIDs)
+	list := slices.DeleteFunc(part.list(), func(object document) bool { return !slices.Contains(wanted, object.text(memberID)) })
+	part.put(memberList, list)
+
+	if *missing = without(*missing, part); len(*missing) == 0 {
+		return part, nil
+	}
+
+	args.put(memberIDs, *missing)
+
+	rest, failure := j.askWith(owner, args)
+	if failure != nil {
+		return nil, failure
+	}
+
+	*missing = without(*missing, rest)
+
+	rest.put(memberList, append(list, rest.list()...))
+
+	return rest, nil
+}
+
+// list decodes the objects of an answer.
+func (d document) list() (all []document) {
+	_ = json.Unmarshal(d[memberList], &all)
+
+	return all
+}
+
+// without returns the IDs that an answer has no object for.
+func without(ids []string, part document) []string {
+	found := map[string]bool{}
+	for _, object := range part.list() {
+		found[object.text(memberID)] = true
+	}
+
+	return slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return found[id] })
 }
 
 // fate is what the products say about an object that changed.

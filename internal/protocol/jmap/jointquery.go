@@ -136,10 +136,9 @@ func (j *jointCall) searchCalls(order []comparator, position int) ([]invocation,
 		args.put("position", position)
 	}
 
-	for _, name := range []string{memberFilter, memberSort} {
-		if value, ok := j.args[name]; ok {
-			args[name] = value
-		}
+	// The director puts the joined result in order, so a product need not be able to.
+	if filter, ok := j.args[memberFilter]; ok {
+		args[memberFilter] = filter
 	}
 
 	raw, err := encodeJSON(args)

@@ -99,7 +99,9 @@ func (h *Handler) serveEvents(call *clientCall) bool {
 
 // ownsWanted reports whether a service owns one of the wanted types.
 func (s *serviceSet) ownsWanted(owner *service, wants eventWants) bool {
-	if slices.ContainsFunc(owner.sharedTypes, func(dataType string) bool { return wants.types[dataType] }) {
+	if slices.ContainsFunc(owner.sharedTypes, func(dataType string) bool {
+		return dataType != typePushSubscription && wants.includes(dataType) // subscriptions have no state
+	}) {
 		return true
 	}
 

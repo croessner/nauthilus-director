@@ -245,6 +245,8 @@ jmap:
   in `using` gets the objects of all products; any other request sees the primary
   alone, as if there were no service. An object that several products know is one with
   the properties of both, so **all products must give a person the same principal ID**.
+  A product that refuses to look for many unknown IDs at once is asked again only for
+  those that no other one has. A `name` that only repeats the ID gives way to a better one.
   Changes are possible with the joined states; more of them than the client takes at
   once, and `queryChanges`, are answered with `cannotCalculateChanges`. Each product
   judges a filter by what it knows itself, so a principal of which one product knows the
@@ -254,9 +256,11 @@ jmap:
   `urn:ietf:params:jmap:principals:availability`.
 - **Push subscriptions** are created at the primary first and then at the service, which
   must accept the property `id` in `PushSubscription/set` and use it as the ID. Each
-  product sends its own verification code for this ID, and the client confirms each. If
-  the service does not take a subscription, mail is still announced and calendars are
-  not, until the client renews or replaces it.
+  product sends its own verification code for this ID, and the client confirms each, in
+  the order in which they come. A client that ignores a second code gets the news of one
+  product only. If the service does not take a subscription, mail is still announced and
+  calendars are not. When the client asks for a longer life of it, the subscription ends
+  with `notFound`, so that the client makes a new one for both.
 - **One push key.** If the primary names an `applicationServerKey` (RFC 9749), the
   service needs the same key pair, because a program can subscribe with one key only. A
   service with another key gets no subscriptions; the log says so.

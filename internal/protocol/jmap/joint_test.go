@@ -128,6 +128,31 @@ func TestJointGet(t *testing.T) {
 	}
 }
 
+// TestJointGetOfUnknownObjects asks a product that refuses to look for many only for those that no other one has.
+func TestJointGetOfUnknownObjects(t *testing.T) {
+	h, mail, _ := jointHarness(t, nil, map[string]string{"Principal/get": `{"accountId":"A","state":"c1","notFound":["own","far"],"list":[{"id":"a"},{"id":"tom","name":"Tom Doe"}]}`})
+	mail.answer = func(body string) (int, string) {
+		answer := `!requestTooLarge`
+		switch {
+		case strings.Contains(body, `"ids":null`):
+			answer = `{"accountId":"A","state":"m1","notFound":[],"list":[{"id":"own"},{"id":"tom","name":"TOM"},{"id":"unwanted"}]}`
+		case strings.Contains(body, `"ids":["far"]`):
+			answer = `{"accountId":"A","state":"m1","notFound":["far"],"list":[]}`
+		}
+
+		return scripted(map[string]string{"Principal/get": answer})(body)
+	}
+
+	_, got := callOne(t, h, usingPrincipals, "Principal/get", `{"accountId":"A","ids":["a","own","tom","far"]}`)
+	sameJSON(t, "list", got["list"], `[{"id":"own"},{"id":"tom","name":"Tom Doe"},{"id":"a"}]`)
+	sameJSON(t, "not found", got["notFound"], `["far"]`)
+
+	mail.answer = scripted(map[string]string{"Principal/get": "!rateLimit"})
+	if name, got := callOne(t, h, usingPrincipals, "Principal/get", `{"accountId":"A","ids":["x"]}`); name != "error" || got["type"] != errorRateLimit {
+		t.Fatalf("answer = %s %v", name, got)
+	}
+}
+
 // TestJointLeavesMailAlone keeps a request for mail alone as it is.
 func TestJointLeavesMailAlone(t *testing.T) {
 	h, mail, calendar := jointHarness(t, map[string]string{"Principal/get": `{"state":"m1"}`}, nil)
@@ -365,16 +390,24 @@ func TestSubscriptionsFollowTheMailStore(t *testing.T) {
 	const using = `"using":["urn:ietf:params:jmap:core"]`
 	h, mail, calendar := jointHarness(t,
 		map[string]string{typePushSubscription + "/set": `{"created":{"k":{"id":"P1","expires":"2026-01-08T00:00:00Z"}}}`,
-			typePushSubscription + "/get": `{"list":[{"id":"P1","expires":"2026-01-08T00:00:00Z","types":null}],"notFound":[]}`},
-		map[string]string{typePushSubscription + "/set": `{"created":{"k":{"id":"P1","expires":"2026-01-07T00:00:00Z"}}}`,
-			typePushSubscription + "/get": `{"list":[{"id":"P1","expires":"2026-01-07T00:00:00Z"},{"id":"other"}],"notFound":[]}`})
+			typePushSubscription + "/get": `{"list":[{"id":"P1"}],"notFound":[]}`},
+		map[string]string{typePushSubscription + "/set": `{"created":{"k":{"id":"P1","expires":"2026-01-07T00:00:00Z"}}}`})
 
 	_, got := callOne(t, h, using, typePushSubscription+"/set", `{"create":{"k":{"url":"https://push.example.test/1","types":null}}}`)
 	sameJSON(t, "created", got["created"], `{"k":{"id":"P1","expires":"2026-01-07T00:00:00Z"}}`)
 	sameJSON(t, "call to the service", lastCall(t, calendar), `{"create":{"k":{"id":"P1","url":"https://push.example.test/1","types":null,"expires":"2026-01-08T00:00:00Z"}}}`)
 
-	_, got = callOne(t, h, using, typePushSubscription+"/get", `{"ids":null}`)
-	sameJSON(t, "list", got["list"], `[{"id":"P1","expires":"2026-01-07T00:00:00Z","types":null}]`)
+	// The mail store knows them all, so nobody else is asked.
+	before := len(calendar.received())
+	if _, got = callOne(t, h, using, typePushSubscription+"/get", `{"ids":null}`); len(calendar.received()) != before {
+		t.Fatalf("the service was asked: %v", calendar.received())
+	}
+	sameJSON(t, "list", got["list"], `[{"id":"P1"}]`)
+
+	// A change of what the same call creates reaches the service by the real ID.
+	mail.answer = scripted(map[string]string{typePushSubscription + "/set": `{"created":{"k":{"id":"P1"}},"updated":{"P1":null}}`})
+	callOne(t, h, using, typePushSubscription+"/set", `{"create":{"k":{}},"update":{"#k":{"types":["Email"]}}}`)
+	sameJSON(t, "call to the service", lastCall(t, calendar), `{"create":{"k":{"id":"P1"}},"update":{"P1":{"types":["Email"]}}}`)
 
 	// The lead says nothing about an end that it took as it was.
 	mail.answer = scripted(map[string]string{typePushSubscription + "/set": `{"created":{"k":{"id":"P1"}}}`})
@@ -455,23 +488,57 @@ func TestSubscriptionsAreConfirmedAndRenewed(t *testing.T) {
 	sameJSON(t, "call to the service", lastCall(t, calendar), rest)
 }
 
+// TestLostSubscriptions ends a subscription that is to last longer but that the service does not have.
+func TestLostSubscriptions(t *testing.T) {
+	const using = `"using":["urn:ietf:params:jmap:core"]`
+	set := typePushSubscription + "/set"
+	h, mail, _ := jointHarness(t, nil, map[string]string{set: `{"notUpdated":{"P1":{"type":"notFound"}}}`})
+	mail.answer = func(body string) (int, string) {
+		answer := `{"updated":{"P1":null},"notUpdated":null}`
+		if strings.Contains(body, "destroy") {
+			answer = `{"destroyed":["P1"]}`
+		}
+
+		return scripted(map[string]string{set: answer})(body)
+	}
+
+	_, got := callOne(t, h, using, set, `{"update":{"P1":{"expires":"2026-01-09T00:00:00Z"}}}`)
+	sameJSON(t, "renewed", got, `{"updated":null,"notUpdated":{"P1":{"type":"notFound"}}}`)
+
+	_, got = callOne(t, h, using, set, `{"update":{"P1":{"types":["Email"]}}}`)
+	sameJSON(t, "other types", got, `{"updated":{"P1":null},"notUpdated":null}`)
+}
+
 // TestSubscriptionsNeedOneKey gives no subscription to a service with a push key of its own.
 func TestSubscriptionsNeedOneKey(t *testing.T) {
 	set := typePushSubscription + "/set"
 	h, _, calendar := jointHarness(t, map[string]string{set: `{"created":{"k":{"id":"P1"}}}`}, map[string]string{set: `{}`})
 	calendar.session = strings.Replace(calendarSession, `"capabilities":{`, `"capabilities":{"urn:ietf:params:jmap:webpush-vapid":{"applicationServerKey":"other"},`, 1)
 
-	readSessionFor(t, h, true)
-	callOne(t, h, `"using":["urn:ietf:params:jmap:core"]`, set, `{"create":{"k":{}}}`)
+	// The keys are compared before anything is created, also if no client has read a session yet.
+	for range 2 {
+		callOne(t, h, `"using":["urn:ietf:params:jmap:core"]`, set, `{"create":{"k":{}}}`)
 
-	if len(calendar.received()) != 0 {
-		t.Fatalf("the service got %v", calendar.received())
+		if len(calendar.received()) != 0 {
+			t.Fatalf("the service got %v", calendar.received())
+		}
+
+		readSessionFor(t, h, true)
 	}
 }
 
 // TestJointEvents passes news of a shared type from both products.
 func TestJointEvents(t *testing.T) {
 	h, mail, calendar := jointHarness(t, nil, nil)
+	owner := &service{sharedTypes: []string{typePrincipal}}
+	set := &serviceSet{all: []*service{owner}, byDataType: map[string]*service{typePrincipal: owner}}
+	if !set.ownsWanted(owner, eventWants{all: true}) || set.ownsWanted(owner, eventWants{types: map[string]bool{"Email": true}}) {
+		t.Fatal("a service with shared types only does not fit the wanted types")
+	}
+	if set.ownerOfMethod(methodAvailability) != owner {
+		t.Fatal("availability does not go to the owner of the principals")
+	}
+
 	_, reader := openJoinedStream(t, h, "types=ShareNotification&closeafter=no&ping=0", "")
 
 	mail.events <- change("m1", `"ShareNotification":"m","Calendar":"no"`)

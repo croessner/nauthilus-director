@@ -53,8 +53,8 @@ type service struct {
 	pool         string
 	protocol     string // of its own login, or empty if it belongs to the mail login
 	blobPrefix   string
-	sharedTypes  []string    // types whose objects it has besides the lead
-	otherKey     atomic.Bool // its push key differs from the lead's
+	sharedTypes  []string     // types whose objects it has besides the lead
+	pushKey      atomic.Int32 // how its push key compares to the lead's
 	capabilities []string
 	timeout      time.Duration
 	transports   *transportFactory
@@ -216,8 +216,8 @@ func (s *serviceSet) ownerOfMethod(method string) *service {
 	dataType, _, _ := strings.Cut(method, "/")
 
 	owner := s.byDataType[dataType]
-	if method == methodAvailability {
-		owner = s.byCapability[capabilityAvailability]
+	if by := s.byCapability[capabilityAvailability]; method == methodAvailability && by != nil {
+		owner = by
 	}
 
 	if !s.denies(owner) {
