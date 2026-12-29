@@ -143,7 +143,8 @@ jmap:
   from the one that every API response names, so a client that compares them reads
   the session again; another client finds the capability when it next connects.
 - **Event streams** with owned types are joined from the streams of the products.
-  Web push stays with the primary and covers its types only.
+  Web push covers the types of the primary, and those of services that share
+  `PushSubscription`, see [below](#types-that-several-products-have).
 - **Failures.** If one product fails, the calls for the others still count. Its own
   calls get `serverUnavailable` when nothing happened and `serverPartialFail` when
   the outcome of a change is open.
@@ -221,6 +222,43 @@ jmap:
   it, all others and all uploads to the primary.
 - **Accounts** that only such a service knows, for example with shared calendars,
   are added to the session with its capabilities.
+
+### Types That Several Products Have
+
+Some objects exist in more than one product: the persons and groups with whom
+something can be shared (`Principal`), the news about it (`ShareNotification`) and the
+push subscriptions. `shared_types` names those that a service has besides the primary,
+and the director joins them:
+
+```yaml
+jmap:
+  services:
+    groupware:
+      capabilities:
+        - urn:ietf:params:jmap:calendars
+        - urn:ietf:params:jmap:contacts
+        - urn:ietf:params:jmap:principals:availability
+      shared_types: [Principal, ShareNotification, PushSubscription]
+```
+
+- **Principals and notifications.** A request that names a capability of the service
+  in `using` gets the objects of all products; any other request sees the primary
+  alone, as if there were no service. An object that several products know is one with
+  the properties of both, so **all products must give a person the same principal ID**.
+  Changes are possible with the joined states, `queryChanges` is answered with
+  `cannotCalculateChanges`. If one product does not answer, the call fails: a part of
+  the list would look like a removal of the rest.
+- **Free and busy times** (`Principal/getAvailability`) come from the service that owns
+  `urn:ietf:params:jmap:principals:availability`.
+- **Push subscriptions** are created at the primary first and then at the service, which
+  must accept the property `id` in `PushSubscription/set` and use it as the ID. Each
+  product sends its own verification code for this ID, and the client confirms each. If
+  the service does not take a subscription, mail is still announced and calendars are
+  not, until the client renews or replaces it.
+- **One push key.** If the primary names an `applicationServerKey` (RFC 9749), the
+  service needs the same key pair, because a program can subscribe with one key only. A
+  service with another key gets no subscriptions; the log says so.
+- **Without a mailbox** the service that leads answers these calls alone.
 
 ## CalDAV And CardDAV
 
@@ -581,6 +619,8 @@ TLS, with director-owned backend credentials or with `deep_check`.
 - On a listener with `services`, each product answers 4xx or 503 only when it has
   executed no method, honors `createdIds`, accepts the same credentials as the
   others and keeps idle connections for longer than 30 seconds.
+- A service with `shared_types` uses the principal IDs of the primary, and for
+  `PushSubscription` its push key and the `id` that a creation names.
 - Optionally refuse accounts that belong to another shard, as defence in depth
   behind the director's own fail-closed routing.
 

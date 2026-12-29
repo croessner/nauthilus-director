@@ -1194,6 +1194,13 @@ and serve every account;
 and
 .B data_types
 name what it owns, each with one owner;
+.B shared_types
+names types whose objects it has besides the mail store, of
+.BR Principal ,
+.B ShareNotification
+and
+.BR PushSubscription ,
+which the Director joins;
 .B timeout
 bounds one API request (default 5m).
 Only with services does the Director read JMAP method calls: it sends each call

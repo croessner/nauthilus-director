@@ -371,6 +371,7 @@ type harnessOptions struct {
 	attributes map[string][]string
 	apiDelay   time.Duration
 	primary    http.Handler // replaces the endpoints of backend a
+	shared     []string     // the types that the service "calendar" shares
 	service    http.Handler // answers for the service "submission"
 	calendar   http.Handler // answers for the service "calendar", which has a login of its own, and for CalDAV
 }
@@ -417,7 +418,7 @@ func startHarness(t *testing.T, options harnessOptions) *harness {
 		server := jmapbackend.Start(t, jmapbackend.Options{Name: "c", TLSConfig: backendTLS, RequireProxyProtocol: true, Handler: options.calendar})
 		selector["calendar"] = harnessBackend("calendar-1", "", server.Address(), certificate.caFile)
 		settings.Services["calendar"] = config.JMAPServiceConfig{
-			BackendPool: "calendar", Capabilities: []string{capabilityCalendars}, DataTypes: []string{"Calendar", "CalendarEvent"}, Timeout: timeout,
+			BackendPool: "calendar", Capabilities: []string{capabilityCalendars, capabilityAvailability}, DataTypes: []string{"Calendar", "CalendarEvent"}, Timeout: timeout, SharedTypes: options.shared,
 			Protocol: "groupware", RequiredScopes: []string{"calendars"}, BlobPrefix: "cal-",
 		}
 		settings.DAV.CalDAV = config.JMAPDAVEntranceConfig{

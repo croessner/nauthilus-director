@@ -53,6 +53,7 @@ const (
 	jmapPathPrefix                   = "/jmap/"
 	jmapListenerPoolOwner            = "the listener's pool"
 	jmapCapabilityCore               = "urn:ietf:params:jmap:core"
+	jmapCapabilityAvailability       = "urn:ietf:params:jmap:principals:availability"
 	jmapCapabilitySubmission         = "urn:ietf:params:jmap:submission"
 )
 
@@ -77,7 +78,9 @@ type JMAPServiceConfig struct {
 	BackendPool  string   `mapstructure:"backend_pool" yaml:"backend_pool"`
 	Capabilities []string `mapstructure:"capabilities" yaml:"capabilities"`
 	DataTypes    []string `mapstructure:"data_types" yaml:"data_types"`
-	Timeout      Duration `mapstructure:"timeout" yaml:"timeout"`
+	// SharedTypes lists types whose objects the service has besides the mail store. The director joins them.
+	SharedTypes []string `mapstructure:"shared_types" yaml:"shared_types,omitempty"`
+	Timeout     Duration `mapstructure:"timeout" yaml:"timeout"`
 	// Protocol names the login area of the service at the authority. Without one the service belongs to the mail login.
 	Protocol string `mapstructure:"protocol" yaml:"protocol,omitempty"`
 	// RequiredScopes lists the scopes of which a token needs one for a service with its own protocol.
@@ -201,6 +204,7 @@ func (s JMAPServiceConfig) normalize() JMAPServiceConfig {
 	s.BackendPool = strings.TrimSpace(s.BackendPool)
 	s.Capabilities = trimmedValues(s.Capabilities)
 	s.DataTypes = trimmedValues(s.DataTypes)
+	s.SharedTypes = trimmedValues(s.SharedTypes)
 	s.RequiredScopes = trimmedValues(s.RequiredScopes)
 	s.Protocol = strings.ToLower(strings.TrimSpace(s.Protocol))
 	s.BlobPrefix = strings.TrimSpace(s.BlobPrefix)
@@ -491,11 +495,38 @@ func validateJMAPServices(path string, listener ListenerConfig, director Directo
 		}
 
 		validateJMAPSubmissionOwner(servicePath, service, problems)
+		validateJMAPSharedTypes(servicePath, service, problems)
 		validateJMAPServiceLogin(servicePath, service, listener.JMAP.Auth, problems)
 		validateJMAPServicePool(servicePath+".backend_pool", service.BackendPool, listener.BackendPool, director, problems)
 	}
 
+	for name, service := range listener.JMAP.Services {
+		for _, dataType := range service.SharedTypes {
+			if owner := types[dataType]; owner != "" && owner != jmapListenerPoolOwner {
+				addProblem(problems, path+"."+name+".shared_types names "+dataType+", which belongs to "+owner+" alone")
+			}
+		}
+	}
+
 	validateJMAPBlobPrefixes(path, listener.JMAP.Services, problems)
+}
+
+// jmapSharedTypes are the types whose objects the director can join.
+var jmapSharedTypes = []string{"Principal", "ShareNotification", "PushSubscription"}
+
+// validateJMAPSharedTypes accepts only types that can be joined, and finds the service that calculates free and busy times
+// among those that know the principals.
+func validateJMAPSharedTypes(path string, service JMAPServiceConfig, problems *[]string) {
+	for index, name := range service.SharedTypes {
+		if !slices.Contains(jmapSharedTypes, name) || slices.Contains(service.SharedTypes[:index], name) {
+			addProblem(problems, path+".shared_types must name each of "+strings.Join(jmapSharedTypes, ", ")+" at most once")
+		}
+	}
+
+	if slices.Contains(service.Capabilities, jmapCapabilityAvailability) &&
+		!slices.Contains(service.SharedTypes, "Principal") && !slices.Contains(service.DataTypes, "Principal") {
+		addProblem(problems, path+".shared_types must contain Principal, because "+jmapCapabilityAvailability+" is about principals")
+	}
 }
 
 // validateJMAPSubmissionOwner keeps the submission capability and its data types together.

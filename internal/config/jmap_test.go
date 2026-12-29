@@ -246,6 +246,14 @@ func TestJMAPServicesValidate(t *testing.T) {
 		path + "data_types must name JMAP data types without a method":     func(_ *Config, s *JMAPServiceConfig) { s.DataTypes = []string{"Identity/get"} },
 		path + "data_types names Blob, which belongs to the listener's":    func(_ *Config, s *JMAPServiceConfig) { s.DataTypes = []string{"Blob"} },
 		path + "capabilities names urn:ietf:params:jmap:core":              func(_ *Config, s *JMAPServiceConfig) { s.Capabilities = []string{jmapCapabilityCore} },
+		path + "shared_types must name each of Principal": func(_ *Config, s *JMAPServiceConfig) { s.SharedTypes = []string{"Principal", "Principal"} },
+		path + "shared_types must name each of":           func(_ *Config, s *JMAPServiceConfig) { s.SharedTypes = []string{"Email"} },
+		path + "shared_types names ShareNotification, which belongs to": func(_ *Config, s *JMAPServiceConfig) {
+			s.DataTypes, s.SharedTypes = append(slices.Clone(s.DataTypes), "ShareNotification"), []string{"ShareNotification"}
+		},
+		path + "shared_types must contain Principal, because": func(_ *Config, s *JMAPServiceConfig) {
+			s.Capabilities = append(slices.Clone(s.Capabilities), jmapCapabilityAvailability)
+		},
 		path + "capabilities must contain urn:ietf:params:jmap:submission": func(_ *Config, s *JMAPServiceConfig) { s.Capabilities = []string{"urn:example:other"} },
 		path + "timeout must be":                                      func(_ *Config, s *JMAPServiceConfig) { s.Timeout = -1 },
 		path + "backend_pool references unknown pool":                 func(_ *Config, s *JMAPServiceConfig) { s.BackendPool = "nowhere" },

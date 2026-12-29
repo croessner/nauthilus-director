@@ -48,16 +48,17 @@ const (
 
 // division says which product each part of a request belongs to.
 type division struct {
-	owners  []*service // of each call
-	touched []*service // the services that a call or a capability names
-	owned   bool       // a call belongs to a service
-	denied  bool       // a capability belongs to a service that the login is not good for
-	changes int        // the runs that may change something
+	owners  []*service   // of each call
+	joint   [][]*service // of each call that the lead answers together with services
+	touched []*service   // the services that a call or a capability names
+	owned   bool         // a service takes part in a call
+	denied  bool         // a capability belongs to a service that the login is not good for
+	changes int          // the runs that may change something
 }
 
 // divide classifies a request.
 func (s *serviceSet) divide(e *envelope) division {
-	d := division{owners: make([]*service, len(e.calls))}
+	d := division{owners: make([]*service, len(e.calls)), joint: make([][]*service, len(e.calls))}
 
 	touch := func(owner *service) {
 		if owner != nil && !slices.Contains(d.touched, owner) {
@@ -78,21 +79,31 @@ func (s *serviceSet) divide(e *envelope) division {
 	for index, call := range e.calls {
 		owner := s.ownerOfMethod(call.name)
 		d.owners[index] = owner
-		d.owned = d.owned || owner != nil
+
+		if owner == nil {
+			d.joint[index] = s.sharersOf(call.name, e.using)
+		}
+
+		d.owned = d.owned || owner != nil || len(d.joint[index]) > 0
 
 		touch(owner)
 
-		if index == 0 || owner != d.owners[index-1] {
+		if d.startsRun(index) {
 			changing = false
 		}
 
 		if !changing && !readOnly(call.name) {
-			d.changes++
+			d.changes += 1 + len(d.joint[index])
 			changing = true
 		}
 	}
 
 	return d
+}
+
+// startsRun reports whether a call cannot go to its product together with the one before it.
+func (d *division) startsRun(index int) bool {
+	return index == 0 || d.owners[index] != d.owners[index-1] || len(d.joint[index]) > 0 || len(d.joint[index-1]) > 0
 }
 
 // serveAPI divides a request among its owners. A request for the primary alone is left to the caller.
@@ -109,7 +120,7 @@ func (h *Handler) serveAPI(call *clientCall) bool {
 		return true
 	}
 
-	if len(parts.touched) == 0 {
+	if len(parts.touched) == 0 && !parts.owned {
 		setBody(call.request, body)
 
 		return false
@@ -310,6 +321,7 @@ type dividedRequest struct {
 	share      int    // what the answer to a change may always occupy
 	changes    int    // the runs still to come that may change something
 	references resolver
+	hurry      bool // the client can do without the answer that comes next
 }
 
 // runCall is a call of a run. One with a failure is answered here and not sent.
@@ -332,12 +344,14 @@ func (d *dividedRequest) serve() {
 
 	for start := 0; start < len(calls); {
 		end := start + 1
-		for end < len(calls) && owners[end] == owners[start] {
+		for end < len(calls) && !d.parts.startsRun(end) {
 			end++
 		}
 
 		if run := d.resolve(calls[start:end]); time.Now().After(until) {
 			d.refuse(run, func(invocation) string { return errorServerUnavailable })
+		} else if sharers := d.parts.joint[start]; len(sharers) > 0 {
+			d.serveJoint(run[0], sharers)
 		} else {
 			d.send(owners[start], run)
 		}
@@ -456,6 +470,10 @@ func (d *dividedRequest) exchange(owner *service, calls []invocation, created ma
 
 			return got, parsed, record
 		}
+	}
+
+	if d.hurry {
+		timeout = min(timeout, sessionServiceTimeout)
 	}
 
 	ctx, cancel := context.WithTimeout(d.call.request.Context(), timeout)

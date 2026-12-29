@@ -86,6 +86,10 @@ func (h *Handler) serveSession(call *clientCall) {
 	}
 
 	for index, other := range h.serviceSessions(call, call.products.all) {
+		if call.products.leading() == nil {
+			call.products.all[index].compareKeys(session, other)
+		}
+
 		session.join(call.products.all[index], other)
 	}
 
@@ -237,6 +241,10 @@ func (d document) joinAccounts(owner *service, theirs document) {
 		}
 
 		if accounts[id] == nil && len(own) > 0 {
+			if owner.shares(typePrincipal) {
+				take(own, offered, capabilityOwner)
+			}
+
 			account.put(memberAccountCaps, own)
 			accounts.put(id, account)
 		}

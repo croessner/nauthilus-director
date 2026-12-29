@@ -36,6 +36,10 @@ director:
 - The owner of a method call is the service whose `data_types` contain the part
   of its name before the slash. Everything else belongs to the primary: `Core`,
   mail, blobs, `PushSubscription` and names nobody knows.
+  `Principal/getAvailability` belongs to the owner of
+  `urn:ietf:params:jmap:principals:availability`.
+- `shared_types` names types whose objects a service has besides the primary; see
+  [Shared Types](#shared-types).
 - `timeout` bounds one API request at the service, the body of its answer
   included (default 5m). A submission may take as long as its transport needs.
 - Validation refuses a capability or data type with two owners,
@@ -184,12 +188,56 @@ Bodies and held responses count against a budget of 1 GiB per listener and
 service does not keep others from the mail store. A request beyond it gets 503 with
 `Retry-After`.
 
+## Shared Types
+
+`Principal`, `ShareNotification` and `PushSubscription` can be in `shared_types`. A
+call for them is a run of its own. The director sends it to the primary and then to
+each service that shares the type, and makes one response of the answers. For
+`Principal` and `ShareNotification` a service takes part only if `using` names one of
+its capabilities; without that the call belongs to the primary.
+
+| Method | Joined response |
+| --- | --- |
+| `/get` | Objects by ID. Of one that several have, objects within it are united, and other properties are the first that is not null. `notFound` has what none has. |
+| `/changes` | The three lists one after the other; `maxChanges` counts for all. A product that is not asked any more keeps its state, and `hasMoreChanges` is true. |
+| `/query` | Every product gives its whole result. The director unites and sorts them and cuts the wanted part out. `canCalculateChanges` is false. A filter that one product does not know holds for none of its objects. |
+| `/queryChanges` | `cannotCalculateChanges` |
+| `/set` | `create` and `update` go to the first product, `destroy` to all. An object is destroyed if one product did so. |
+
+- The state is `nd1.` and the encoded states of all products by name. A state without
+  one of each product gives `cannotCalculateChanges`, or `stateMismatch` for `ifInState`.
+- An error of one product is the response. If another one has destroyed something
+  before, it is `serverPartialFail`. Only `accountNotFound` counts as a product without
+  objects, because a shared account can belong to one product alone.
+- A result reference that points to no earlier response gives `invalidResultReference`.
+- In a joined event stream each product tells of a shared type. The states in it are
+  those of the product and not the joined ones; a client that finds another state
+  than its own asks for the changes.
+
+**Push subscriptions.** The primary decides, and its answer counts. After it the
+service gets what the primary has done:
+
+- `create` with the additional property `id`, the one that the primary gave, and with
+  its `expires`. The subscription goes to the service whatever its `types` are, because
+  they can change.
+- `update` of what the primary updated. A change with nothing but a
+  `verificationCode` that the primary refused goes to the service, and what the service
+  accepts is updated.
+- `destroy` always.
+
+`expires` is the earliest of all products. A service that fails or takes longer than 10
+seconds changes nothing in the answer. `/get` shows the subscriptions of the primary;
+those that only the service has end by themselves.
+
+If the sessions name different values of `applicationServerKey`, the service gets no
+new subscriptions, and a warning is logged.
+
 ## Event Source
 
 The types asked for decide:
 
 - Only types of the primary: one stream, unchanged.
-- Types of services too, or `*`: one stream to the primary, which checks the
+- Types of services too, shared ones included, or `*`: one stream to the primary, which checks the
   parameters, and one to each owner, joined to one.
 
 In a joined stream each event passes with the types its sender owns; an event
@@ -209,7 +257,8 @@ after it had served the stream, the joined stream ends and the client returns wi
 other credentials. A service that never took them is only tried again. The drain of a
 service backend does not cut its streams; they end with the product.
 
-Web push stays with the primary, so it covers the primary's types only.
+Web push covers the primary's types, and those of a service that shares
+`PushSubscription`.
 
 ## Observability
 
@@ -238,4 +287,6 @@ arguments and IDs are never logged.
   both directions, each row of the failure table, no repetition, no placement
   held during a service request, session with and without the service, joined
   events with reconnection.
+- Package tests with shared types: each method of the table, products without the
+  account, a failure after a change, subscriptions with one ID and two codes, events.
 - E2E with the real binary: session, mixed request and event stream of one user.

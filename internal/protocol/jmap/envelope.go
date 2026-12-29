@@ -39,6 +39,7 @@ const (
 	memberCalls      = "methodCalls"
 	memberCreatedIDs = "createdIds"
 
+	nameError                   = "error" // the name of the response to a call that failed
 	errorInvalidResultReference = "invalidResultReference"
 	errorRequestTooLarge        = "requestTooLarge"
 	errorServerUnavailable      = "serverUnavailable"
@@ -84,7 +85,7 @@ func (i invocation) MarshalJSON() ([]byte, error) {
 
 // methodError is the response to a call that no product answered.
 func methodError(kind string, id string) invocation {
-	return invocation{name: "error", args: json.RawMessage(`{"type":"` + kind + `"}`), id: id}
+	return invocation{name: nameError, args: json.RawMessage(`{"type":"` + kind + `"}`), id: id}
 }
 
 // envelope is a JMAP request object (RFC 8620 section 3.3).

@@ -53,6 +53,8 @@ type service struct {
 	pool         string
 	protocol     string // of its own login, or empty if it belongs to the mail login
 	blobPrefix   string
+	sharedTypes  []string    // types whose objects it has besides the lead
+	otherKey     atomic.Bool // its push key differs from the lead's
 	capabilities []string
 	timeout      time.Duration
 	transports   *transportFactory
@@ -148,7 +150,7 @@ func newDAVServices(cfg Config) map[endpoint]*service {
 // add registers one service.
 func (s *serviceSet) add(name string, settings config.JMAPServiceConfig, cfg Config) {
 	added := newService(name, settings.BackendPool, settings.Timeout, cfg)
-	added.protocol, added.blobPrefix, added.capabilities = settings.Protocol, settings.BlobPrefix, settings.Capabilities
+	added.protocol, added.blobPrefix, added.capabilities, added.sharedTypes = settings.Protocol, settings.BlobPrefix, settings.Capabilities, settings.SharedTypes
 
 	s.all = append(s.all, added)
 
@@ -213,7 +215,12 @@ func (s *serviceSet) denies(owner *service) bool {
 func (s *serviceSet) ownerOfMethod(method string) *service {
 	dataType, _, _ := strings.Cut(method, "/")
 
-	if owner := s.byDataType[dataType]; !s.denies(owner) {
+	owner := s.byDataType[dataType]
+	if method == methodAvailability {
+		owner = s.byCapability[capabilityAvailability]
+	}
+
+	if !s.denies(owner) {
 		return owner
 	}
 
@@ -249,7 +256,7 @@ func (s *serviceSet) using(named []string, owner *service) []string {
 	kept := make([]string, 0, len(named))
 
 	for _, capability := range named {
-		if s.byCapability[capability] == owner || owner != nil && capability == capabilityCore {
+		if s.byCapability[capability] == owner || owner != nil && (capability == capabilityCore || owner.sharesCapability(capability)) {
 			kept = append(kept, capability)
 		}
 	}

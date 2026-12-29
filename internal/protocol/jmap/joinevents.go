@@ -25,6 +25,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -98,6 +99,10 @@ func (h *Handler) serveEvents(call *clientCall) bool {
 
 // ownsWanted reports whether a service owns one of the wanted types.
 func (s *serviceSet) ownsWanted(owner *service, wants eventWants) bool {
+	if slices.ContainsFunc(owner.sharedTypes, func(dataType string) bool { return wants.types[dataType] }) {
+		return true
+	}
+
 	for dataType, by := range s.byDataType {
 		if by == owner && wants.includes(dataType) {
 			return true
@@ -357,7 +362,7 @@ func (j *joinedStream) owned(owner *service, data string) (string, bool) {
 	for id := range accounts {
 		states := accounts.member(id)
 		for dataType := range states {
-			if j.call.products.byDataType[dataType] != owner || !j.wants.includes(dataType) {
+			if !j.call.products.tells(owner, dataType) || !j.wants.includes(dataType) {
 				delete(states, dataType)
 			}
 		}

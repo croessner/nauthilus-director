@@ -834,6 +834,9 @@ director:
         #     backend_pool: groupware
         #     capabilities: ["urn:ietf:params:jmap:calendars"]
         #     data_types: [Calendar, CalendarEvent]
+        #     # Types whose objects the service has besides the mail store; the
+        #     # director joins them.
+        #     shared_types: [Principal, ShareNotification, PushSubscription]
         #     # A login area of its own at the authority, for accounts and
         #     # credentials that are not good for mail.
         #     protocol: jmap-groupware
