@@ -93,14 +93,17 @@ type httpAuthRequest struct {
 	AuthLoginAttempt   uint   `json:"auth_login_attempt,omitempty"`
 }
 
+// httpAuthResponse is the strict Nauthilus JSON envelope. UniqueUserIDField is accepted because the decoder
+// rejects unknown fields; the director routes by account and does not use it.
 type httpAuthResponse struct {
-	OK            bool                `json:"ok"`
-	AccountField  string              `json:"account_field,omitempty"`
-	TOTPSecret    string              `json:"totp_secret_field,omitempty"`
-	Backend       int                 `json:"backend,omitempty"`
-	Attributes    map[string][]string `json:"attributes,omitempty"`
-	StatusMessage string              `json:"status_message,omitempty"`
-	Error         string              `json:"error,omitempty"`
+	OK                bool                `json:"ok"`
+	AccountField      string              `json:"account_field,omitempty"`
+	UniqueUserIDField string              `json:"unique_user_id_field,omitempty"`
+	TOTPSecret        string              `json:"totp_secret_field,omitempty"`
+	Backend           int                 `json:"backend,omitempty"`
+	Attributes        map[string][]string `json:"attributes,omitempty"`
+	StatusMessage     string              `json:"status_message,omitempty"`
+	Error             string              `json:"error,omitempty"`
 }
 
 // NewHTTPClient creates an HTTP authority client.

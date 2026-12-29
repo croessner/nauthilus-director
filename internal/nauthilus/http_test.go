@@ -60,7 +60,7 @@ func TestHTTPAuthenticateSendsStrictNauthilusJSON(t *testing.T) {
 		assertFieldAbsent(t, captured, "service")
 
 		writer.Header().Set("Content-Type", defaultHTTPContentType)
-		_, _ = writer.Write([]byte(`{"ok":true,"account_field":"uid","backend":7,"attributes":{"uid":["alice"],"tenant":["blue"]}}`))
+		_, _ = writer.Write([]byte(`{"ok":true,"account_field":"mail","unique_user_id_field":"uid","backend":7,"attributes":{"mail":["alice"],"uid":["u-1"],"tenant":["blue"]}}`))
 	}))
 	defer server.Close()
 
