@@ -582,6 +582,14 @@ func TestAlertEvents(t *testing.T) {
 		t.Fatal("the alert came without its ID")
 	}
 
+	// Without the mail store the calendar service may lead. The types of the client count there too.
+	for dataType, want := range map[string]bool{typeCalendarAlert: true, typeCalendarEvent: false} {
+		leading := &joinedStream{call: &clientCall{products: &serviceSet{}}, wants: eventWants{types: map[string]bool{dataType: true}}}
+		if got := leading.render(nil, event{name: eventCalendarAlert, data: "{}"}); (got != "") != want {
+			t.Fatalf("leading service, type %s: %q", dataType, got)
+		}
+	}
+
 	// Another product does not announce alerts.
 	h, _, calendar := jointHarness(t, nil, nil)
 	_, reader = openJoinedStream(t, h, "types=*&closeafter=no&ping=0", "")
