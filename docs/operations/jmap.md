@@ -248,7 +248,7 @@ jmap:
   alone, as if there were no service. An object that several products know is one with
   the properties of both, so **all products must give a person the same principal ID**.
   A product that refuses to look for many unknown IDs at once is asked again only for
-  those that no other one has. A `name` that only repeats the ID gives way to a better one.
+  those that no other one has. A `name` that only repeats the ID or the `email` gives way to a better one.
   Changes are possible with the joined states; more of them than the client takes at
   once, and `queryChanges`, are answered with `cannotCalculateChanges`. Each product
   judges a filter by what it knows itself, so a principal of which one product knows the

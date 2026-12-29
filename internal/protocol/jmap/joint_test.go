@@ -130,12 +130,12 @@ func TestJointGet(t *testing.T) {
 
 // TestJointGetOfUnknownObjects asks a product that refuses to look for many only for those that no other one has.
 func TestJointGetOfUnknownObjects(t *testing.T) {
-	h, mail, _ := jointHarness(t, nil, map[string]string{"Principal/get": `{"accountId":"A","state":"c1","notFound":["own","far"],"list":[{"id":"a"},{"id":"tom","name":"Tom Doe"}]}`})
+	h, mail, _ := jointHarness(t, nil, map[string]string{"Principal/get": `{"accountId":"A","state":"c1","notFound":["own","far"],"list":[{"id":"a"},{"id":"tom","name":"Tom Doe"},{"id":"ann","name":"Ann Doe"}]}`})
 	mail.answer = func(body string) (int, string) {
 		answer := `!requestTooLarge`
 		switch {
 		case strings.Contains(body, `"ids":null`):
-			answer = `{"accountId":"A","state":"m1","notFound":[],"list":[{"id":"own"},{"id":"tom","name":"TOM"},{"id":"unwanted"}]}`
+			answer = `{"accountId":"A","state":"m1","notFound":[],"list":[{"id":"own"},{"id":"tom","name":"TOM"},{"id":"ann","name":"ann@example.test","email":"Ann@example.test"},{"id":"unwanted"}]}`
 		case strings.Contains(body, `"ids":["far"]`):
 			answer = `{"accountId":"A","state":"m1","notFound":["far"],"list":[]}`
 		}
@@ -143,8 +143,8 @@ func TestJointGetOfUnknownObjects(t *testing.T) {
 		return scripted(map[string]string{"Principal/get": answer})(body)
 	}
 
-	_, got := callOne(t, h, usingPrincipals, "Principal/get", `{"accountId":"A","ids":["a","own","tom","far"]}`)
-	sameJSON(t, "list", got["list"], `[{"id":"own"},{"id":"tom","name":"Tom Doe"},{"id":"a"}]`)
+	_, got := callOne(t, h, usingPrincipals, "Principal/get", `{"accountId":"A","ids":["a","own","tom","ann","far"]}`)
+	sameJSON(t, "list", got["list"], `[{"id":"own"},{"id":"tom","name":"Tom Doe"},{"id":"ann","name":"Ann Doe","email":"Ann@example.test"},{"id":"a"}]`)
 	sameJSON(t, "not found", got["notFound"], `["far"]`)
 
 	mail.answer = scripted(map[string]string{"Principal/get": "!rateLimit"})

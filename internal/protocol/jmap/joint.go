@@ -81,6 +81,7 @@ const (
 	errorNoAccount       = "accountNotFound"
 	errorRateLimit       = "rateLimit"
 	memberName           = "name"
+	memberEmail          = "email"
 
 	jointStatePrefix = "nd1."
 )
@@ -369,6 +370,13 @@ func fill(object document, more document) {
 	}
 }
 
+// named reports whether an object has a name that says more than its ID and its address.
+func (d document) named() bool {
+	name := d.text(memberName)
+
+	return name != "" && !strings.EqualFold(name, d.text(memberID)) && !strings.EqualFold(name, d.text(memberEmail))
+}
+
 // objects is a list of objects by ID in the order in which they came.
 type objects struct {
 	order []string
@@ -384,8 +392,7 @@ func (o *objects) add(list json.RawMessage) {
 	for _, object := range more {
 		id := object.text(memberID)
 		if have := o.byID[id]; have != nil {
-			// A name that only repeats the ID is none if another product knows more.
-			if name := object.text(memberName); name != "" && !strings.EqualFold(name, id) && strings.EqualFold(have.text(memberName), id) {
+			if object.named() && !have.named() {
 				have[memberName] = object[memberName]
 			}
 
