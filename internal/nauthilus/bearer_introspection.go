@@ -78,6 +78,17 @@ type BearerIntrospectionRequest struct {
 	AuthorityName         string
 	AuthorizationIdentity string
 	BearerToken           Secret
+	// Policy replaces the configured resource and scope checks, if given.
+	Policy *BearerPolicy
+}
+
+// BearerPolicy says which tokens one request may use. The scopes of an accepted token are for the caller to judge, who
+// can then tell a token without the right scope from an invalid one.
+type BearerPolicy struct {
+	// Resources are the resource indicators of which the token must carry one.
+	Resources []string
+	// OrConfigured also accepts the tokens that the configured audience, resource and binding accept.
+	OrConfigured bool
 }
 
 // LogFields returns secret-free fields for bearer introspection diagnostics.
@@ -157,7 +168,7 @@ func (i *SASLBearerIntrospector) Introspect(ctx context.Context, request BearerI
 		return resultWithDecision(DecisionTemporaryFailure, "", "", "", nil), err
 	}
 
-	return i.mapIntrospectionResult(result)
+	return i.mapIntrospectionResult(result, request.Policy)
 }
 
 // normalized returns canonical request metadata without mutating secret-bearing input.
@@ -234,12 +245,12 @@ func (i *SASLBearerIntrospector) requestIntrospection(
 }
 
 // mapIntrospectionResult enforces active, scope and account policy before success.
-func (i *SASLBearerIntrospector) mapIntrospectionResult(result OIDCIntrospectionResult) (AuthResult, error) {
+func (i *SASLBearerIntrospector) mapIntrospectionResult(result OIDCIntrospectionResult, policy *BearerPolicy) (AuthResult, error) {
 	if !result.Active {
 		return resultWithDecision(DecisionRejected, "", "", "bearer token inactive", nil), nil
 	}
 
-	if !i.tokenBindingAccepts(result) {
+	if !i.tokenBindingAccepts(result, policy) {
 		return resultWithDecision(DecisionRejected, "", "", "bearer token audience or resource mismatch", nil), nil
 	}
 
@@ -248,7 +259,7 @@ func (i *SASLBearerIntrospector) mapIntrospectionResult(result OIDCIntrospection
 		requiredScope = defaultBearerIntrospectionRequiredScope
 	}
 
-	if !bearerScopePresent(result.Scopes, requiredScope) {
+	if policy == nil && !bearerScopePresent(result.Scopes, requiredScope) {
 		return resultWithDecision(DecisionRejected, "", "", "required bearer scope missing", nil), nil
 	}
 
@@ -257,13 +268,16 @@ func (i *SASLBearerIntrospector) mapIntrospectionResult(result OIDCIntrospection
 		return resultWithDecision(DecisionRejected, "", "", "bearer account claim missing", nil), nil
 	}
 
-	return resultWithDecision(
+	accepted := resultWithDecision(
 		DecisionAuthenticated,
 		account,
 		bearerSessionIDFromClaims(result.Claims),
 		"",
 		safeBearerAttributes(result.Claims, i.config.AccountClaim),
-	), nil
+	)
+	accepted.Subject, accepted.Scopes = result.Subject, result.Scopes
+
+	return accepted, nil
 }
 
 // tokenBindingAccepts applies the listener's token binding to an active introspection response.
@@ -273,7 +287,19 @@ func (i *SASLBearerIntrospector) mapIntrospectionResult(result OIDCIntrospection
 // them active for this listener's dedicated introspection client, which it does only for tokens
 // issued to that client or to a client or registration profile on its introspection allowlist.
 // Tokens bound to another resource are still refused locally.
-func (i *SASLBearerIntrospector) tokenBindingAccepts(result OIDCIntrospectionResult) bool {
+func (i *SASLBearerIntrospector) tokenBindingAccepts(result OIDCIntrospectionResult, policy *BearerPolicy) bool {
+	if policy != nil {
+		if slices.ContainsFunc(policy.Resources, func(resource string) bool {
+			return result.MatchesAudienceOrResource("", resource)
+		}) {
+			return true
+		}
+
+		if !policy.OrConfigured {
+			return false
+		}
+	}
+
 	if result.MatchesAudienceOrResource(i.config.RequiredAudience, i.config.RequiredResource) {
 		return true
 	}

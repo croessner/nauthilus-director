@@ -172,7 +172,7 @@ func TestJMAPListenerValidationRejectsUnsafePolicy(t *testing.T) {
 		{
 			name:   "health path overlaps jmap",
 			mutate: func(entry *ListenerConfig) { entry.JMAP.HealthPath = "/jmap/healthz" },
-			want:   "director.listeners.jmap.jmap.health_path must not overlap the proxied JMAP paths",
+			want:   "director.listeners.jmap.jmap.health_path must not overlap the proxied JMAP, CalDAV and CardDAV paths",
 		},
 		{
 			name:   "negative body limit",
@@ -269,6 +269,52 @@ func TestJMAPServicesValidate(t *testing.T) {
 	services[""] = services["submission"]
 
 	expectValidationError(t, cfg, "services names must consist of")
+}
+
+// TestJMAPEntrancesValidate checks services with a login of their own, DAV and the metadata.
+func TestJMAPEntrancesValidate(t *testing.T) {
+	entrances := func(mutate func(*JMAPListenerConfig, *JMAPServiceConfig)) Config {
+		return jmapServiceTestConfig(func(c *Config, s *JMAPServiceConfig) {
+			jmap := c.Director.Listeners["jmap"].JMAP
+			jmap.PublicBaseURL = "https://mail.example.test"
+			jmap.Auth.Bearer = JMAPBearerAuthConfig{Enabled: true, RequiredResource: "https://mail.example.test/", RequiredScope: "mail"}
+			jmap.Auth.Bearer.Metadata = JMAPBearerMetadataConfig{Enabled: true, AuthorizationServers: []string{"https://login.example.test"}}
+			jmap.DAV.CalDAV = JMAPDAVEntranceConfig{BackendPool: "jmap-submission", RequiredScopes: []string{"calendars"}}
+			s.Protocol, s.RequiredScopes, s.BlobPrefix = "groupware", []string{"calendars"}, "gw-"
+
+			mutate(jmap, s)
+		})
+	}
+
+	cfg := entrances(func(*JMAPListenerConfig, *JMAPServiceConfig) {})
+	if err := NewLoader().Validate(cfg); err != nil {
+		t.Fatalf("Validate returned error: %v", err)
+	}
+
+	if dav := cfg.Director.Listeners["jmap"].JMAP.DAV; dav.CalDAV.Protocol != CalDAVProtocol || dav.CalDAV.Timeout.Std() != 5*time.Minute || dav.CardDAV.Open() {
+		t.Fatalf("dav = %+v", dav)
+	}
+
+	const path = "director.listeners.jmap.jmap."
+
+	for want, mutate := range map[string]func(*JMAPListenerConfig, *JMAPServiceConfig){
+		path + "services.submission.protocol must consist of":           func(_ *JMAPListenerConfig, s *JMAPServiceConfig) { s.Protocol = "a b" },
+		path + "services.submission.protocol must differ from jmap":     func(_ *JMAPListenerConfig, s *JMAPServiceConfig) { s.Protocol = "jmap" },
+		path + "services.submission.required_scopes requires":           func(_ *JMAPListenerConfig, s *JMAPServiceConfig) { s.Protocol = "" },
+		path + "services.submission.required_scopes is required":        func(_ *JMAPListenerConfig, s *JMAPServiceConfig) { s.RequiredScopes = nil },
+		path + "services.submission.required_scopes must contain":       func(_ *JMAPListenerConfig, s *JMAPServiceConfig) { s.RequiredScopes = []string{"a b"} },
+		path + "services.submission.blob_prefix must consist of":        func(_ *JMAPListenerConfig, s *JMAPServiceConfig) { s.BlobPrefix = "a/" },
+		path + "dav.caldav.backend_pool is required":                    func(j *JMAPListenerConfig, _ *JMAPServiceConfig) { j.DAV.CalDAV.BackendPool = "" },
+		path + "dav.caldav.backend_pool must differ":                    func(j *JMAPListenerConfig, _ *JMAPServiceConfig) { j.DAV.CalDAV.BackendPool = "jmap-default" },
+		path + "dav.caldav.required_scopes is required":                 func(j *JMAPListenerConfig, _ *JMAPServiceConfig) { j.DAV.CalDAV.RequiredScopes = nil },
+		path + "dav.caldav.accepted_resources is required":              func(j *JMAPListenerConfig, _ *JMAPServiceConfig) { j.Auth.Bearer.Metadata.Enabled = false },
+		path + "auth.bearer.accepted_resources must contain":            func(j *JMAPListenerConfig, _ *JMAPServiceConfig) { j.Auth.Bearer.AcceptedResources = []string{""} },
+		path + "auth.bearer.metadata.enabled requires public_base_url":  func(j *JMAPListenerConfig, _ *JMAPServiceConfig) { j.PublicBaseURL = "" },
+		path + "auth.bearer.metadata.authorization_servers is required": func(j *JMAPListenerConfig, _ *JMAPServiceConfig) { j.Auth.Bearer.Metadata.AuthorizationServers = nil },
+		path + "health_path must not overlap":                           func(j *JMAPListenerConfig, _ *JMAPServiceConfig) { j.HealthPath = "/caldav/healthz" },
+	} {
+		expectValidationError(t, entrances(mutate), want)
+	}
 }
 
 // TestJMAPSubconfigRejectedOnOtherListeners keeps JMAP policy scoped to JMAP listeners.

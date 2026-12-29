@@ -60,6 +60,9 @@ const (
 	testPool           = "jmap-default"
 	testPublicBaseURL  = "https://mail.example.test"
 	testShardAttribute = "mailShard"
+	testCalDAVResource = testPublicBaseURL + "/caldav/"
+
+	capabilityCalendars = "urn:ietf:params:jmap:calendars"
 )
 
 // testCertificate is one self-signed certificate valid for localhost and 127.0.0.1.
@@ -129,6 +132,12 @@ type fakeAuthority struct {
 	authCalls    int
 	lookupCalls  int
 	lastRequests []nauthilus.RequestContext
+	// accepted, further and noStore are the parts of a check for several protocols.
+	accepted []string
+	further  []string
+	noStore  bool
+	// lookups replaces the answer to the lookups of a protocol.
+	lookups map[string]nauthilus.AuthResult
 }
 
 // Authenticate accepts only the fixture password for the fixture account.
@@ -137,6 +146,7 @@ func (f *fakeAuthority) Authenticate(_ context.Context, request nauthilus.AuthRe
 	defer f.mu.Unlock()
 
 	f.authCalls++
+	f.further = request.FurtherProtocols
 	f.lastRequests = append(f.lastRequests, request.Context)
 
 	if f.tempfail {
@@ -147,7 +157,7 @@ func (f *fakeAuthority) Authenticate(_ context.Context, request nauthilus.AuthRe
 		return nauthilus.AuthResult{Decision: nauthilus.DecisionRejected}, nil
 	}
 
-	return nauthilus.AuthResult{Decision: nauthilus.DecisionAuthenticated, Account: strings.ToUpper(testAccount), Attributes: f.attributes}, nil
+	return nauthilus.AuthResult{Decision: nauthilus.DecisionAuthenticated, Account: strings.ToUpper(testAccount), Attributes: f.attributes, AcceptedProtocols: f.accepted, NoStore: f.noStore}, nil
 }
 
 // LookupIdentity resolves the fixture account without a credential.
@@ -160,6 +170,10 @@ func (f *fakeAuthority) LookupIdentity(_ context.Context, request nauthilus.Iden
 
 	if f.lookupTempfail {
 		return nauthilus.AuthResult{Decision: nauthilus.DecisionTemporaryFailure}, errors.New("authority down")
+	}
+
+	if result, ok := f.lookups[request.Context.Protocol]; ok {
+		return result, nil
 	}
 
 	if f.lookupReject || request.Context.Username != testAccount {
@@ -184,18 +198,27 @@ func (f *fakeAuthority) calls() (int, int) {
 
 // fakeIntrospector accepts only the fixture token.
 type fakeIntrospector struct {
-	calls atomic.Int64
+	calls   atomic.Int64
+	scopes  []string // instead of the one for mail
+	subject string
+	policy  atomic.Pointer[nauthilus.BearerPolicy] // of the last request
 }
 
 // Introspect maps the fixture token to the fixture account without routing attributes.
 func (f *fakeIntrospector) Introspect(_ context.Context, request nauthilus.BearerIntrospectionRequest) (nauthilus.AuthResult, error) {
 	f.calls.Add(1)
+	f.policy.Store(request.Policy)
+
+	scopes := f.scopes
+	if scopes == nil {
+		scopes = []string{"mail"}
+	}
 
 	if request.BearerToken.Value() != testToken || request.Protocol != Protocol {
 		return nauthilus.AuthResult{Decision: nauthilus.DecisionRejected}, nil
 	}
 
-	return nauthilus.AuthResult{Decision: nauthilus.DecisionAuthenticated, Account: testAccount}, nil
+	return nauthilus.AuthResult{Decision: nauthilus.DecisionAuthenticated, Account: testAccount, Subject: f.subject, Scopes: scopes}, nil
 }
 
 // fakePlacer implements the placement boundary over fixed backends per shard.
@@ -349,6 +372,7 @@ type harnessOptions struct {
 	apiDelay   time.Duration
 	primary    http.Handler // replaces the endpoints of backend a
 	service    http.Handler // answers for the service "submission"
+	calendar   http.Handler // answers for the service "calendar", which has a login of its own, and for CalDAV
 }
 
 // startHarness starts two fake backends and a JMAP handler behind a loopback TLS listener.
@@ -377,15 +401,28 @@ func startHarness(t *testing.T, options harnessOptions) *harness {
 		options.settings(&settings)
 	}
 
-	var selector ServiceSelector
+	selector := fakeSelector{}
+	settings.Services = map[string]config.JMAPServiceConfig{}
+	timeout := cmp.Or(settings.Timeouts.BackendResponseHeader, config.NewDuration(5*time.Second))
 
 	if options.service != nil {
 		server := jmapbackend.Start(t, jmapbackend.Options{Name: "s", TLSConfig: backendTLS, RequireProxyProtocol: true, Handler: options.service})
-		selector = fakeSelector{backend: harnessBackend("submission-1", "", server.Address(), certificate.caFile)}
-		timeout := cmp.Or(settings.Timeouts.BackendResponseHeader, config.NewDuration(5*time.Second))
-		settings.Services = map[string]config.JMAPServiceConfig{"submission": {
+		selector["submission"] = harnessBackend("submission-1", "", server.Address(), certificate.caFile)
+		settings.Services["submission"] = config.JMAPServiceConfig{
 			BackendPool: "submission", Capabilities: []string{capabilitySubmission}, DataTypes: []string{"Identity", "EmailSubmission"}, Timeout: timeout,
-		}}
+		}
+	}
+
+	if options.calendar != nil {
+		server := jmapbackend.Start(t, jmapbackend.Options{Name: "c", TLSConfig: backendTLS, RequireProxyProtocol: true, Handler: options.calendar})
+		selector["calendar"] = harnessBackend("calendar-1", "", server.Address(), certificate.caFile)
+		settings.Services["calendar"] = config.JMAPServiceConfig{
+			BackendPool: "calendar", Capabilities: []string{capabilityCalendars}, DataTypes: []string{"Calendar", "CalendarEvent"}, Timeout: timeout,
+			Protocol: "groupware", RequiredScopes: []string{"calendars"}, BlobPrefix: "cal-",
+		}
+		settings.DAV.CalDAV = config.JMAPDAVEntranceConfig{
+			BackendPool: "calendar", RequiredScopes: []string{"calendars"}, AcceptedResources: []string{testCalDAVResource}, Timeout: timeout,
+		}
 	}
 
 	h := &harness{
@@ -435,13 +472,16 @@ func startHarness(t *testing.T, options harnessOptions) *harness {
 }
 
 // fakeSelector knows one backend for every service pool.
-type fakeSelector struct {
-	backend backend.Backend
-}
+type fakeSelector map[string]backend.Backend
 
 // SelectInPool returns the one backend.
-func (s fakeSelector) SelectInPool(context.Context, backend.SelectionRequest) (backend.Backend, error) {
-	return s.backend, nil
+func (s fakeSelector) SelectInPool(_ context.Context, request backend.SelectionRequest) (backend.Backend, error) {
+	selected, ok := s[request.BackendPool]
+	if !ok {
+		return backend.Backend{}, errors.New("no such pool")
+	}
+
+	return selected, nil
 }
 
 // harnessBackend describes one fake JMAP backend as a director backend entry.

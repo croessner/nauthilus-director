@@ -91,10 +91,12 @@ type httpAuthRequest struct {
 	TLSFingerprint     string `json:"ssl_fingerprint,omitempty"`
 	OIDCCID            string `json:"oidc_cid,omitempty"`
 	AuthLoginAttempt   uint   `json:"auth_login_attempt,omitempty"`
+
+	FurtherProtocols []string `json:"further_protocols,omitempty"`
 }
 
-// httpAuthResponse is the strict Nauthilus JSON envelope. UniqueUserIDField is accepted because the decoder
-// rejects unknown fields; the director routes by account and does not use it.
+// httpAuthResponse is the strict Nauthilus JSON envelope. AcceptedProtocols and NoStore come only in answers to a
+// request with further protocols.
 type httpAuthResponse struct {
 	OK                bool                `json:"ok"`
 	AccountField      string              `json:"account_field,omitempty"`
@@ -104,6 +106,8 @@ type httpAuthResponse struct {
 	Attributes        map[string][]string `json:"attributes,omitempty"`
 	StatusMessage     string              `json:"status_message,omitempty"`
 	Error             string              `json:"error,omitempty"`
+	AcceptedProtocols []string            `json:"accepted_protocols,omitempty"`
+	NoStore           bool                `json:"no_store,omitempty"`
 }
 
 // NewHTTPClient creates an HTTP authority client.
@@ -248,6 +252,7 @@ func (c *HTTPClient) Authenticate(ctx context.Context, request AuthRequest) (Aut
 	}
 
 	body := newHTTPAuthRequest(request.Context, request.Credential, request.AuthLoginAttempt)
+	body.FurtherProtocols = request.FurtherProtocols
 
 	return c.doAuth(ctx, operationAuthenticate, body)
 }
@@ -501,11 +506,9 @@ func mapHTTPAuthResponse(operation authOperation, response httpAuthResponse) (Au
 		return resultWithDecision(DecisionTemporaryFailure, "", "", "", nil), err
 	}
 
-	return resultWithDecision(
-		DecisionAuthenticated,
-		account,
-		"",
-		statusMessage,
-		response.Attributes,
-	), nil
+	result := resultWithDecision(DecisionAuthenticated, account, "", statusMessage, response.Attributes)
+	result.Subject = responseSubject(response.UniqueUserIDField, response.Attributes)
+	result.AcceptedProtocols, result.NoStore = response.AcceptedProtocols, response.NoStore
+
+	return result, nil
 }

@@ -66,7 +66,7 @@ func (d document) put(name string, value any) {
 // serveSession joins the session resources of the primary and all services (RFC 8620 section 2).
 func (h *Handler) serveSession(call *clientCall) {
 	// This also ends the circle of a service that by mistake reads the mail store through here.
-	if !h.reserve(call, &h.budget, int64(2*(1+len(h.services.all))*maxSessionBytes)) {
+	if !h.reserve(call, &h.budget, int64(2*(1+len(call.products.all))*maxSessionBytes)) {
 		return
 	}
 
@@ -75,7 +75,7 @@ func (h *Handler) serveSession(call *clientCall) {
 	defer cancel()
 
 	got, record := newCapture(maxSessionBytes), call.subRecord()
-	got.fill(func() { h.toPrimary(call, call.sessionRequest(ctx), record, got) })
+	got.fill(func() { h.toLead(call, call.sessionRequest(ctx), record, got) })
 
 	session := readSession(got)
 	if session == nil {
@@ -85,8 +85,12 @@ func (h *Handler) serveSession(call *clientCall) {
 		return
 	}
 
-	for index, other := range h.serviceSessions(call, h.services.all) {
-		session.join(h.services.all[index], other)
+	for index, other := range h.serviceSessions(call, call.products.all) {
+		session.join(call.products.all[index], other)
+	}
+
+	for _, owner := range call.products.denied {
+		session.leaveOut(owner)
 	}
 
 	session.limitCalls()
@@ -172,6 +176,8 @@ func readSession(got *capture) document {
 // join gives the capabilities of a service to it. A service without a session is left out, and the
 // state then differs from the one of every API response, so that the client asks again.
 func (d document) join(owner *service, other document) {
+	d.joinAccounts(owner, other.member(memberAccounts))
+
 	own, accounts, primary := d.member(memberCapabilities), d.member(memberAccounts), d.member(memberPrimaryAccounts)
 	theirs, theirAccounts, theirPrimary := other.member(memberCapabilities), other.member(memberAccounts), other.member(memberPrimaryAccounts)
 
@@ -206,6 +212,58 @@ func (d document) join(owner *service, other document) {
 		d.put(memberState, state+"!"+owner.name)
 	} else {
 		own.put(capabilityCore, smallestLimits(own.member(capabilityCore), theirs.member(capabilityCore)))
+	}
+
+	d.put(memberCapabilities, own)
+	d.put(memberAccounts, accounts)
+	d.put(memberPrimaryAccounts, primary)
+}
+
+// joinAccounts adds the accounts that only a service with a login of its own knows, such as one that shares calendars but
+// no mail.
+func (d document) joinAccounts(owner *service, theirs document) {
+	if owner.protocol == "" {
+		return
+	}
+
+	accounts := d.member(memberAccounts)
+
+	for id := range theirs {
+		account := theirs.member(id)
+		offered, own := account.member(memberAccountCaps), document{}
+
+		for _, capability := range owner.capabilities {
+			take(own, offered, capability)
+		}
+
+		if accounts[id] == nil && len(own) > 0 {
+			account.put(memberAccountCaps, own)
+			accounts.put(id, account)
+		}
+	}
+
+	d.put(memberAccounts, accounts)
+}
+
+// leaveOut removes the capabilities of a service that the login is not good for.
+func (d document) leaveOut(owner *service) {
+	own, accounts, primary := d.member(memberCapabilities), d.member(memberAccounts), d.member(memberPrimaryAccounts)
+
+	for _, capability := range owner.capabilities {
+		delete(own, capability)
+		delete(primary, capability)
+	}
+
+	for id := range accounts {
+		account := accounts.member(id)
+		capabilities := account.member(memberAccountCaps)
+
+		for _, capability := range owner.capabilities {
+			delete(capabilities, capability)
+		}
+
+		account.put(memberAccountCaps, capabilities)
+		accounts.put(id, account)
 	}
 
 	d.put(memberCapabilities, own)

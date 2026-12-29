@@ -32,6 +32,15 @@ type AuthResult struct {
 	SessionID     string
 	StatusMessage string
 	Attributes    map[string][]string
+	// Subject is the unique user ID: of a token its subject, of a password check or a lookup the value the
+	// authority names as such. It is empty when the authority gives none.
+	Subject string
+	// AcceptedProtocols lists the protocols a password is good for, if AuthRequest.FurtherProtocols was sent.
+	AcceptedProtocols []string
+	// NoStore forbids to keep this successful result, because the password can be revoked at any time.
+	NoStore bool
+	// Scopes are the scopes of a token.
+	Scopes []string
 }
 
 // ListAccountsResult is the director-internal account-listing outcome.

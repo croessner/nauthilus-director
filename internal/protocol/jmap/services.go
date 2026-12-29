@@ -23,6 +23,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -50,15 +51,20 @@ type ServiceSelector interface {
 type service struct {
 	name         string
 	pool         string
+	protocol     string // of its own login, or empty if it belongs to the mail login
+	blobPrefix   string
 	capabilities []string
 	timeout      time.Duration
 	transports   *transportFactory
 	facts        atomic.Pointer[serviceFacts]
 }
 
-// serviceSet knows the owner of every capability and data type of one listener.
+// serviceSet knows the owner of every capability and data type of one listener. For one login it is a view, in which
+// the lead stands in for the mail store that the login is not good for.
 type serviceSet struct {
 	all          []*service
+	lead         *service   // answers what no other service owns; nil for the mail store
+	denied       []*service // the login is not good for them
 	byCapability map[string]*service
 	byDataType   map[string]*service
 }
@@ -98,12 +104,12 @@ func (s *service) learn(session document) {
 
 // newServiceSet indexes the configured services; the result is nil without any.
 func newServiceSet(cfg Config) (*serviceSet, error) {
-	if len(cfg.Settings.Services) == 0 {
-		return nil, nil
+	if cfg.ServiceSelector == nil && (len(cfg.Settings.Services) > 0 || len(davSettings(cfg.Settings)) > 0) {
+		return nil, errors.New("jmap: services require a backend selector")
 	}
 
-	if cfg.ServiceSelector == nil {
-		return nil, errors.New("jmap: services require a backend selector")
+	if len(cfg.Settings.Services) == 0 {
+		return nil, nil
 	}
 
 	set := &serviceSet{byCapability: map[string]*service{}, byDataType: map[string]*service{}}
@@ -115,18 +121,29 @@ func newServiceSet(cfg Config) (*serviceSet, error) {
 	return set, nil
 }
 
-// add registers one service with a transport whose response timeout is its own.
-func (s *serviceSet) add(name string, settings config.JMAPServiceConfig, cfg Config) {
-	cfg.Settings.Timeouts.BackendResponseHeader = settings.Timeout
+// newService creates a product with a transport whose response timeout is its own.
+func newService(name string, pool string, timeout config.Duration, cfg Config) *service {
+	cfg.Settings.Timeouts.BackendResponseHeader = timeout
 	// A product must not close a connection on which a submission is just being written.
 	cfg.Settings.Timeouts.Idle = config.NewDuration(min(cfg.Settings.Timeouts.Idle.Std(), serviceIdleTimeout))
-	added := &service{
-		name:         name,
-		pool:         settings.BackendPool,
-		capabilities: settings.Capabilities,
-		timeout:      settings.Timeout.Std(),
-		transports:   newTransportFactory(cfg),
+
+	return &service{name: name, pool: pool, timeout: timeout.Std(), transports: newTransportFactory(cfg)}
+}
+
+// newDAVServices returns the products behind the open DAV entrances. Their names cannot be those of JMAP services.
+func newDAVServices(cfg Config) map[endpoint]*service {
+	services := map[endpoint]*service{}
+	for target, dav := range davSettings(cfg.Settings) {
+		services[target] = newService("dav:"+string(target), dav.BackendPool, dav.Timeout, cfg)
 	}
+
+	return services
+}
+
+// add registers one service.
+func (s *serviceSet) add(name string, settings config.JMAPServiceConfig, cfg Config) {
+	added := newService(name, settings.BackendPool, settings.Timeout, cfg)
+	added.protocol, added.blobPrefix, added.capabilities = settings.Protocol, settings.BlobPrefix, settings.Capabilities
 
 	s.all = append(s.all, added)
 
@@ -139,14 +156,87 @@ func (s *serviceSet) add(name string, settings config.JMAPServiceConfig, cfg Con
 	}
 }
 
-// ownerOfMethod returns the service that owns a method, or nil for the primary.
+// view returns the products that a login is good for. Without the mail store one of the others leads, preferably one
+// that keeps files.
+func (s *serviceSet) view(who principal) *serviceSet {
+	if s == nil {
+		return nil
+	}
+
+	view := &serviceSet{byCapability: s.byCapability, byDataType: s.byDataType}
+
+	for _, owner := range s.all {
+		if owner.protocol == "" && who.mail || owner.protocol != "" && slices.Contains(who.services, owner.name) {
+			view.all = append(view.all, owner)
+		} else {
+			view.denied = append(view.denied, owner)
+		}
+	}
+
+	if who.mail || len(view.all) == 0 {
+		return view
+	}
+
+	lead := max(0, slices.IndexFunc(view.all, func(owner *service) bool { return owner.blobPrefix != "" }))
+	view.lead = view.all[lead]
+	view.all = slices.Delete(view.all, lead, lead+1)
+	isLead := func(_ string, owner *service) bool { return owner == view.lead }
+	view.byCapability, view.byDataType = maps.Clone(s.byCapability), maps.Clone(s.byDataType)
+
+	maps.DeleteFunc(view.byCapability, isLead)
+	maps.DeleteFunc(view.byDataType, isLead)
+
+	return view
+}
+
+// leading returns the service that leads instead of the mail store, or nil.
+func (s *serviceSet) leading() *service {
+	if s == nil {
+		return nil
+	}
+
+	return s.lead
+}
+
+// denies reports a service that the login is not good for.
+func (s *serviceSet) denies(owner *service) bool {
+	return owner != nil && slices.Contains(s.denied, owner)
+}
+
+// ownerOfMethod returns the service that owns a method, or nil for the lead. A method of a denied service goes to the
+// lead, who does not execute it, because its capability is refused before.
 func (s *serviceSet) ownerOfMethod(method string) *service {
 	dataType, _, _ := strings.Cut(method, "/")
 
-	return s.byDataType[dataType]
+	if owner := s.byDataType[dataType]; !s.denies(owner) {
+		return owner
+	}
+
+	return nil
 }
 
-// using returns the capabilities of a request that belong to one product.
+// ownerOfBlob returns the service that a download path belongs to, or nil for the lead.
+func (s *serviceSet) ownerOfBlob(escapedPath string) *service {
+	parts := strings.SplitN(strings.TrimPrefix(escapedPath, pathDownloadPrefix), "/", 3)
+	if len(parts) < 2 {
+		return nil
+	}
+
+	blobID, err := url.PathUnescape(parts[1])
+	if err != nil {
+		return nil
+	}
+
+	for _, owner := range s.all {
+		if owner.blobPrefix != "" && strings.HasPrefix(blobID, owner.blobPrefix) {
+			return owner
+		}
+	}
+
+	return nil
+}
+
+// using returns the capabilities of a request that belong to one product, nil being the lead.
 func (s *serviceSet) using(named []string, owner *service) []string {
 	kept := make([]string, 0, len(named))
 
@@ -162,7 +252,7 @@ func (s *serviceSet) using(named []string, owner *service) []string {
 // serveServices answers requests that concern more than the primary. It reports false, with the
 // request still intact, when the primary alone answers it.
 func (h *Handler) serveServices(call *clientCall) bool {
-	if h.services == nil {
+	if call.products == nil {
 		return false
 	}
 
@@ -175,6 +265,13 @@ func (h *Handler) serveServices(call *clientCall) bool {
 		return h.serveAPI(call)
 	case endpointEventSource:
 		return h.serveEvents(call)
+	case endpointDownload:
+		owner := call.products.ownerOfBlob(call.request.URL.EscapedPath())
+		if owner != nil {
+			h.passTo(call, owner)
+		}
+
+		return owner != nil
 	default:
 		return false
 	}
@@ -186,6 +283,8 @@ type clientCall struct {
 	request *http.Request
 	record  *requestRecord
 	who     principal
+	// products are those the login is good for; nil if there is only the mail store.
+	products *serviceSet
 	// releases give back what the request holds of the listener's memory budgets.
 	releases []func()
 }
@@ -210,6 +309,25 @@ func (c *clientCall) subRequest(ctx context.Context) *http.Request {
 	return request
 }
 
+// passTo sends the client's request to a service as it is.
+func (h *Handler) passTo(call *clientCall, owner *service) {
+	h.sendToService(call, owner, call.request, call.record, call.writer)
+}
+
+// toLead sends a derived request to the mail store or to the service that leads instead of it.
+func (h *Handler) toLead(call *clientCall, request *http.Request, record *requestRecord, writer http.ResponseWriter) {
+	lead := call.products.leading()
+	if lead == nil {
+		h.toPrimary(call, request, record, writer)
+
+		return
+	}
+
+	defer func() { call.record.adopt(record) }()
+
+	h.sendToService(call, lead, request.WithContext(withRequestRecord(request.Context(), record)), record, &statusWriter{ResponseWriter: writer})
+}
+
 // toPrimary sends a derived request through the ordinary pipeline of the listener. The placement of
 // the account is held until the answer is complete and not longer.
 func (h *Handler) toPrimary(call *clientCall, request *http.Request, record *requestRecord, writer http.ResponseWriter) {
@@ -228,11 +346,9 @@ func (h *Handler) toPrimary(call *clientCall, request *http.Request, record *req
 	}
 }
 
-// toService sends a derived request to a backend of a service. No placement state is touched: the
-// service holds no mailbox and may itself ask the mail store of the account. usable, if given, judges
-// the complete answer before the request is recorded.
+// toService sends a derived request to a service and records it. usable, if given, judges the complete
+// answer before.
 func (h *Handler) toService(call *clientCall, owner *service, request *http.Request, record *requestRecord, writer http.ResponseWriter, usable func() bool) {
-	record.pool = owner.pool
 	target := &statusWriter{ResponseWriter: writer}
 	ctx := withRequestRecord(request.Context(), record)
 
@@ -243,6 +359,15 @@ func (h *Handler) toService(call *clientCall, owner *service, request *http.Requ
 
 		h.recordRequest(context.WithoutCancel(ctx), record, target.status)
 	}()
+
+	h.sendToService(call, owner, request.WithContext(ctx), record, target)
+}
+
+// sendToService sends a request to a backend of a service. No placement state is touched: the service
+// holds no mailbox and may itself ask the mail store of the account.
+func (h *Handler) sendToService(call *clientCall, owner *service, request *http.Request, record *requestRecord, target *statusWriter) {
+	record.pool = owner.pool
+	ctx := request.Context()
 
 	selected, err := h.config.ServiceSelector.SelectInPool(ctx, backend.SelectionRequest{
 		AccountKey:  strings.ToLower(call.who.account),
@@ -264,6 +389,14 @@ func (h *Handler) toService(call *clientCall, owner *service, request *http.Requ
 	record.backendIdentifier = selected.Identifier
 	record.shardTag = selected.ShardTag
 	ctx = withProxyTarget(ctx, proxyTarget{backend: selected, downstream: downstream, record: record, service: owner})
+
+	if record.endpoint == endpointEventSource && owner == call.products.leading() {
+		streamCtx, stop := h.superviseServiceStream(ctx, call.who, selected.Identifier, record)
+		defer stop()
+
+		ctx = streamCtx
+	}
+
 	// The service gets the credentials of the user and nothing else that belongs to another product.
 	request = request.WithContext(ctx)
 	request.Header.Del("Cookie")

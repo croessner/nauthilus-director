@@ -71,8 +71,8 @@ func (h *Handler) serveEvents(call *clientCall) bool {
 
 	var owners []*service
 
-	for _, owner := range h.services.all {
-		if h.services.ownsWanted(owner, wants) {
+	for _, owner := range call.products.all {
+		if call.products.ownsWanted(owner, wants) {
 			owners = append(owners, owner)
 		}
 	}
@@ -149,7 +149,7 @@ func (j *joinedStream) lead(ctx context.Context, query url.Values) {
 	}}
 
 	record := j.call.subRecord()
-	broken := aborted(func() { j.handler.toPrimary(j.call, request, record, source) })
+	broken := aborted(func() { j.handler.toLead(j.call, request, record, source) })
 
 	if reason := record.failure(); reason != "" {
 		j.call.record.setReason(reason)
@@ -357,7 +357,7 @@ func (j *joinedStream) owned(owner *service, data string) (string, bool) {
 	for id := range accounts {
 		states := accounts.member(id)
 		for dataType := range states {
-			if j.handler.services.byDataType[dataType] != owner || !j.wants.includes(dataType) {
+			if j.call.products.byDataType[dataType] != owner || !j.wants.includes(dataType) {
 				delete(states, dataType)
 			}
 		}

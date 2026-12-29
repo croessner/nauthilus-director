@@ -99,6 +99,8 @@ type AuthRequest struct {
 	Context          RequestContext
 	Credential       Secret
 	AuthLoginAttempt uint
+	// FurtherProtocols asks in the same check which other protocols the password is good for.
+	FurtherProtocols []string
 }
 
 // IdentityLookupRequest contains trusted no-auth identity lookup input.

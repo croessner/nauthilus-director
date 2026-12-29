@@ -88,6 +88,7 @@ type Handler struct {
 	auth       *authenticator
 	transports *transportFactory
 	services   *serviceSet
+	dav        map[endpoint]*service
 	budget     memoryBudget // for requests and sessions
 	// answers is a budget of its own, because a slow service keeps its requests for long, and that
 	// must not refuse anyone a session or a request to the mail store.
@@ -120,6 +121,7 @@ func NewHandler(cfg Config) (*Handler, error) {
 		config:     cfg,
 		auth:       auth,
 		services:   services,
+		dav:        newDAVServices(cfg),
 		transports: newTransportFactory(cfg),
 		recorder:   observability.NormalizeRecorder(cfg.Observability),
 		conns:      map[net.Conn]*downstreamConn{},

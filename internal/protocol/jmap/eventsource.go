@@ -18,6 +18,7 @@ package jmap
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -43,7 +44,13 @@ func (h *Handler) superviseEventStream(ctx context.Context, lease placement.Leas
 		cancel()
 	}
 
-	unregister := h.registerLocalStream(lease, stopStream)
+	affinity := lease.Affinity()
+	unregister := h.registerLocalStream(runtimectl.LocalSessionInfo{
+		SessionID:         lease.SessionID(),
+		Tenant:            affinity.Key.Tenant,
+		UserHash:          affinity.Key.AccountKey,
+		BackendIdentifier: lease.Backend().Backend.Identifier,
+	}, stopStream)
 	done := make(chan struct{})
 
 	go func() {
@@ -55,6 +62,32 @@ func (h *Handler) superviseEventStream(ctx context.Context, lease placement.Leas
 	return streamCtx, func() {
 		cancel()
 		<-done
+		unregister()
+	}
+}
+
+// superviseServiceStream lets the event stream of a leading service end on a local runtime close. It has no lease,
+// because the service has no placement.
+func (h *Handler) superviseServiceStream(ctx context.Context, who principal, backendIdentifier string, record *requestRecord) (context.Context, func()) {
+	streamCtx, cancel := context.WithCancel(ctx)
+
+	identifier, err := newHolderID()
+	if err != nil {
+		return streamCtx, cancel
+	}
+
+	unregister := h.registerLocalStream(runtimectl.LocalSessionInfo{
+		SessionID:         identifier,
+		Tenant:            strings.TrimSpace(h.config.DefaultTenant),
+		UserHash:          strings.ToLower(who.account),
+		BackendIdentifier: backendIdentifier,
+	}, func(reason string) {
+		record.setReason(reason)
+		cancel()
+	})
+
+	return streamCtx, func() {
+		cancel()
 		unregister()
 	}
 }
@@ -146,7 +179,7 @@ func (h *Handler) keepRequestHold(ctx context.Context, lease placement.LeaseHand
 }
 
 // registerLocalStream exposes the stream to runtime kick, backend drain and listener hard drain.
-func (h *Handler) registerLocalStream(lease placement.LeaseHandle, stop func(string)) func() {
+func (h *Handler) registerLocalStream(info runtimectl.LocalSessionInfo, stop func(string)) func() {
 	if h.config.LocalSessions == nil {
 		return func() {}
 	}
@@ -159,16 +192,9 @@ func (h *Handler) registerLocalStream(lease placement.LeaseHandle, stop func(str
 		return nil
 	})
 
-	affinity := lease.Affinity()
+	info.ListenerName, info.DirectorInstance = h.config.ListenerName, h.config.DirectorInstanceID
 
-	unregister, err := h.config.LocalSessions.Register(runtimectl.LocalSessionInfo{
-		SessionID:         lease.SessionID(),
-		ListenerName:      h.config.ListenerName,
-		Tenant:            affinity.Key.Tenant,
-		UserHash:          affinity.Key.AccountKey,
-		BackendIdentifier: lease.Backend().Backend.Identifier,
-		DirectorInstance:  h.config.DirectorInstanceID,
-	}, handle)
+	unregister, err := h.config.LocalSessions.Register(info, handle)
 	if err != nil {
 		return func() {}
 	}

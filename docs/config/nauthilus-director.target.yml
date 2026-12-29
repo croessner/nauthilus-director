@@ -781,6 +781,16 @@ director:
             # allowlist binding requires introspection_client.client_id and
             # makes required_audience/required_resource optional.
             token_binding: audience_resource
+            # Further resource indicators that JMAP accepts.
+            # accepted_resources: ["https://mail.example.org/.well-known/jmap"]
+            # Compare the subject of a token with the unique user ID of the
+            # lookup, also for the mail login; services with a protocol of
+            # their own and DAV always do.
+            # require_subject: true
+            # Publish where the login server is (RFC 9728).
+            # metadata:
+            #   enabled: true
+            #   authorization_servers: ["https://login.example.org"]
             # Optional dedicated introspection client for this listener only;
             # an empty client_id inherits the authority's client. Secrets are
             # file paths, checked for readability at listener start.
@@ -819,6 +829,23 @@ director:
         #     backend_pool: jmap-submission
         #     capabilities: ["urn:ietf:params:jmap:submission"]
         #     data_types: [Identity, EmailSubmission]
+        #     timeout: 5m
+        #   groupware:
+        #     backend_pool: groupware
+        #     capabilities: ["urn:ietf:params:jmap:calendars"]
+        #     data_types: [Calendar, CalendarEvent]
+        #     # A login area of its own at the authority, for accounts and
+        #     # credentials that are not good for mail.
+        #     protocol: jmap-groupware
+        #     required_scopes: ["urn:ietf:params:oauth:scope:calendars"]
+        #     blob_prefix: gw-
+        # CalDAV and CardDAV below /caldav/ and /carddav/; closed without a pool.
+        # dav:
+        #   caldav:
+        #     backend_pool: groupware
+        #     protocol: caldav
+        #     required_scopes: ["urn:ietf:params:oauth:scope:calendars"]
+        #     accepted_resources: ["https://mail.example.org/caldav/"]
         #     timeout: 5m
 
   routing:

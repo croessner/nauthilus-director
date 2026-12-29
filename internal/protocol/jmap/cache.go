@@ -80,13 +80,14 @@ func newAuthCache(ttl time.Duration, maxEntries int, now func() time.Time) (*aut
 	}, nil
 }
 
-// key derives the cache key of one credential as seen from one client address.
-func (c *authCache) key(cred credential, clientIP string) cacheKey {
+// key derives the cache key of one credential as seen from one client address at one entrance.
+func (c *authCache) key(cred credential, clientIP string, entrance string) cacheKey {
 	mac := hmac.New(sha256.New, c.secret)
 	writeKeyPart(mac, cred.scheme)
 	writeKeyPart(mac, cred.username)
 	writeKeyPart(mac, cred.secret.Value())
 	writeKeyPart(mac, clientIP)
+	writeKeyPart(mac, entrance)
 
 	var key cacheKey
 

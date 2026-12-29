@@ -66,8 +66,9 @@ upgrade never opens a new port by itself.
 
 ## Proxied Surface
 
-Only these paths are forwarded; everything else is answered 404 without
-authentication:
+Only these paths are forwarded, and the trees of open
+[CalDAV and CardDAV](#caldav-and-carddav) entrances; everything else is answered 404
+without authentication:
 
 | Path | Methods | Endpoint label |
 | --- | --- | --- |
@@ -171,6 +172,109 @@ The service receives the credentials of the user, as the mail store does; treat 
 with the same trust. [Backend requirements](#backend-requirements) names what it
 must fulfill.
 
+### Services With A Login Of Their Own
+
+Some accounts have calendars and no mailbox, and a password or a token may be good
+for calendars only. A service that names a `protocol` has its own login area at the
+authority; one without belongs to the mail login (protocol `jmap`):
+
+```yaml
+jmap:
+  auth:
+    bearer:
+      # A token is good for JMAP if it names one of these besides the binding.
+      accepted_resources: ["https://mail.example.org/.well-known/jmap"]
+      # Compare the subject of a token with the unique user ID of the lookup, also
+      # for the mail login.
+      require_subject: true
+  services:
+    groupware:
+      backend_pool: groupware
+      capabilities: ["urn:ietf:params:jmap:calendars", "urn:ietf:params:jmap:contacts"]
+      data_types: [Calendar, CalendarEvent, CalendarEventNotification, ParticipantIdentity, AddressBook, ContactCard]
+      protocol: jmap-groupware
+      required_scopes: ["urn:ietf:params:oauth:scope:calendars", "urn:ietf:params:oauth:scope:contacts"]
+      blob_prefix: gw-
+```
+
+- **Passwords** are checked once, with the protocols of the services in
+  `further_protocols` (Nauthilus 4.4.0). The answer names those the password is good
+  for. An older Nauthilus names none and checks `jmap` alone; then all services are
+  open to the login, and each checks the password itself.
+- **Tokens** are introspected once. The mail store needs `required_scope`, a service
+  one of its `required_scopes`. For each area whose scope the token has, the director
+  looks the account up with the protocol of the area. The lookup must find the same
+  account, and for a service the same unique user ID as the subject of the token, so
+  the authority must answer with one. A valid token without any of the scopes is
+  refused with 403 and `insufficient_scope`.
+- **What the login is not good for** is missing in the session, and a request that
+  names such a capability is refused with `unknownCapability`. Without the mail login
+  nothing goes to the mail store and no placement is opened: the service with a
+  `blob_prefix`, else the first by name, answers the session, the core methods,
+  uploads and the event stream instead. A person whom the search for `jmap` does not
+  find has no mailbox. A search that fails for the moment is no absence: the request
+  is answered 503.
+- **Files.** Downloads whose blob ID begins with the `blob_prefix` of a service go to
+  it, all others and all uploads to the primary.
+- **Accounts** that only such a service knows, for example with shared calendars,
+  are added to the session with its capabilities.
+
+## CalDAV And CardDAV
+
+`jmap.dav` opens the trees `/caldav/` and `/carddav/` of a JMAP listener and forwards
+them unchanged to a product. Each is closed without a `backend_pool`:
+
+```yaml
+jmap:
+  dav:
+    caldav:
+      backend_pool: groupware
+      protocol: caldav            # default: the name of the entrance
+      required_scopes: ["urn:ietf:params:oauth:scope:calendars"]
+      accepted_resources: ["https://mail.example.org/", "https://mail.example.org/caldav/"]
+      timeout: 5m
+    carddav:
+      backend_pool: groupware
+      required_scopes: ["urn:ietf:params:oauth:scope:contacts"]
+      accepted_resources: ["https://mail.example.org/", "https://mail.example.org/carddav/"]
+```
+
+- `/.well-known/caldav` and `/.well-known/carddav` redirect to an open tree without a
+  login (RFC 6764).
+- Every other request needs a login, `OPTIONS` included. Passwords and lookups use the
+  `protocol` of the entrance. A token must name one of its `accepted_resources`; the
+  binding of the listener does not count here.
+- The methods of WebDAV, CalDAV and CardDAV pass without locks. Bodies are limited to
+  `limits.max_request_body_bytes`. No placement is opened, cookies are removed.
+- The pool is one of protocol `jmap` whose backends share a `shard_tag`, as for
+  services, and may be the pool of a service.
+
+## Finding The Login Server
+
+With `auth.bearer.metadata.enabled` (default off) the listener publishes the metadata
+of RFC 9728 for every address below its entrances at
+`/.well-known/oauth-protected-resource/<path>`, without a login, and names it in every
+`Bearer` challenge:
+
+```yaml
+jmap:
+  public_base_url: https://mail.example.org
+  auth:
+    bearer:
+      metadata:
+        enabled: true
+        authorization_servers: ["https://login.example.org"]
+```
+
+The published names come from `public_base_url`, never from the `Host` header. A program
+that follows the RFC asks for a token for the address it started with. Therefore
+the addresses `<public_base_url>/.well-known/jmap`, `/caldav/` and `/carddav/` are then
+accepted without being listed, each at its own entrance only; register them at the login
+server. `/.well-known/oauth-protected-resource` itself describes the whole server
+if JMAP accepts tokens for `public_base_url`. The products behind the director compare
+the resource themselves: a token for `/.well-known/jmap` opens only those that accept
+this resource too.
+
 ## Authentication
 
 Every request is authenticated; there are no sessions or cookies at the
@@ -216,7 +320,8 @@ director.
 | --- | --- |
 | No `Authorization` header | 401 with `WWW-Authenticate: Basic realm="…", charset="UTF-8"` and/or `Bearer realm="…"` |
 | Unsupported scheme, malformed or oversized credential | 401 with the challenges, `error="invalid_token"` on Bearer |
-| Rejected password, inactive token, wrong audience/resource/scope, unknown account | 401 with the challenges |
+| Rejected password, inactive token, wrong audience/resource, unknown account | 401 with the challenges |
+| Valid token without a scope for anything behind the entrance | 403 with `error="insufficient_scope"` and the scopes, reason class `insufficient_scope` (401 in earlier releases) |
 | Token whose identity lookup names another account | 401 with the challenges, `error="invalid_token"` on Bearer, reason class `bearer_account_mismatch` |
 | Authority unreachable or temporary failure | 503 with `Retry-After` |
 
@@ -229,10 +334,11 @@ director and need no master user.
 Successful results are cached in process for `jmap.auth.cache.ttl` (default
 30s, at most 10m) and up to `jmap.auth.cache.max_entries` (default 10000,
 least recently used first out). The key is an HMAC-SHA-256, under a random key
-created at process start, of the scheme, the credential and the client address,
+created at process start, of the scheme, the credential, the client address and the entrance,
 so neither the credential nor a reusable digest of it is kept, a restart
 invalidates the cache and every new client address reaches Nauthilus again.
-Rejected and failed credentials are never cached. The cache only saves the
+Rejected and failed credentials are never cached, nor are successful ones that the
+authority marks with `no_store`, such as app passwords. The cache only saves the
 routing decision: the backend still verifies the credential of every request,
 so a revoked password or token stops working at the backend immediately.
 
@@ -338,10 +444,12 @@ failed. Metrics:
   lifetimes)
 
 Labels: `protocol`, `listener`, `backend_pool`, `operation` (`session`, `api`,
-`upload`, `download`, `eventsource`, `health`, `unknown`), `status_class`
+`upload`, `download`, `eventsource`, `caldav`, `carddav`, `redirect`, `metadata`,
+`health`, `unknown`), `status_class`
 (`2xx` … `5xx`, `none` for aborted streams), `result` (authentication outcome:
-`authenticated`, `cached`, `missing`, `malformed`, `rejected`, `tempfail`,
-`none`) and `reason_class` (`ok`, `auth`, `routing`, `no_backend`,
+`authenticated`, `cached`, `missing`, `malformed`, `rejected`,
+`account_mismatch`, `insufficient_scope`, `tempfail`, `none`) and `reason_class` (`ok`,
+`auth`, `bearer_account_mismatch`, `insufficient_scope`, `routing`, `no_backend`,
 `backend_connect`, `timeout`, `size_body_too_large`, `not_found`,
 `unsupported`, `control_action`, `canceled`, `unavailable`,
 `temporary_failure`). Each request to a service adds an event with the pool of the
@@ -475,7 +583,8 @@ TLS, with director-owned backend credentials or with `deep_check`.
 
 - JMAP over WebSocket (RFC 8887) is not proxied; requests carrying an
   `Upgrade` header are refused with 400.
-- No CORS handling: preflight `OPTIONS` requests are answered 405, so browser
+- No CORS handling: preflight `OPTIONS` requests are answered 405 (401 below `/caldav/`
+  and `/carddav/`), so browser
   clients on another origin are not supported.
 - No rewriting of session URLs; backends must advertise the public URL.
 - Route lookup (`nauthilus-directorctl route lookup --protocol jmap`) uses the

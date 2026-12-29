@@ -22,6 +22,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/croessner/nauthilus-director/internal/backend"
@@ -65,15 +66,27 @@ func (h *Handler) serveRequest(writer http.ResponseWriter, request *http.Request
 		return
 	}
 
-	who, ok := h.authenticateRequest(responseWriter, request, record)
+	who, ok := h.authenticateRequest(responseWriter, request, record, target)
 	if !ok {
 		return
 	}
 
-	call := &clientCall{writer: responseWriter, request: request, record: record, who: who}
+	call := &clientCall{writer: responseWriter, request: request, record: record, who: who, products: h.services.view(who)}
 	defer call.release()
 
+	if owner := h.dav[target]; owner != nil {
+		h.passTo(call, owner)
+
+		return
+	}
+
 	if h.serveServices(call) {
+		return
+	}
+
+	if lead := call.products.leading(); lead != nil {
+		h.passTo(call, lead)
+
 		return
 	}
 
@@ -89,7 +102,7 @@ func (h *Handler) serveRequest(writer http.ResponseWriter, request *http.Request
 
 // admit applies the path allowlist, method allowlist, local health answer and body bounds.
 func (h *Handler) admit(writer *statusWriter, request *http.Request, record *requestRecord) (endpoint, bool) {
-	target := classifyEndpoint(request.URL.Path, h.config.Settings.HealthPath)
+	target := h.classify(request.URL.Path)
 	record.endpoint = target
 
 	if target == endpointUnknown {
@@ -115,15 +128,7 @@ func (h *Handler) admit(writer *statusWriter, request *http.Request, record *req
 		return target, false
 	}
 
-	if target == endpointHealth {
-		writer.Header().Set(headerContentType, healthContentType)
-		writer.Header().Set(headerCacheControl, headerNoStore)
-		writer.WriteHeader(http.StatusOK)
-
-		if request.Method != http.MethodHead {
-			_, _ = writer.Write([]byte(healthBody))
-		}
-
+	if h.answerLocally(writer, request, record, target) {
 		return target, false
 	}
 
@@ -140,9 +145,33 @@ func (h *Handler) admit(writer *statusWriter, request *http.Request, record *req
 	return target, true
 }
 
-// authenticateRequest resolves the principal or answers 401/503 with the configured challenges.
-func (h *Handler) authenticateRequest(writer *statusWriter, request *http.Request, record *requestRecord) (principal, bool) {
-	who, outcome := h.auth.authenticate(request.Context(), request)
+// answerLocally serves what needs neither a login nor a backend.
+func (h *Handler) answerLocally(writer *statusWriter, request *http.Request, record *requestRecord, target endpoint) bool {
+	switch target {
+	case endpointHealth:
+		writer.Header().Set(headerContentType, healthContentType)
+		writer.Header().Set(headerCacheControl, headerNoStore)
+		writer.WriteHeader(http.StatusOK)
+
+		if request.Method != http.MethodHead {
+			_, _ = writer.Write([]byte(healthBody))
+		}
+	case endpointRedirect:
+		// A relative address, because only the client knows by which name it came (RFC 6764 section 5).
+		writer.Header().Set("Location", pathTrailingSlash+strings.TrimPrefix(request.URL.Path, pathWellKnown)+pathTrailingSlash)
+		writer.WriteHeader(http.StatusMovedPermanently)
+	case endpointMetadata:
+		h.describe(writer, request, record)
+	default:
+		return false
+	}
+
+	return true
+}
+
+// authenticateRequest resolves the principal or answers 401/403/503 with the configured challenges.
+func (h *Handler) authenticateRequest(writer *statusWriter, request *http.Request, record *requestRecord, target endpoint) (principal, bool) {
+	who, outcome := h.auth.authenticate(request.Context(), request, target)
 	record.auth = outcome
 
 	switch outcome {
@@ -153,17 +182,24 @@ func (h *Handler) authenticateRequest(writer *statusWriter, request *http.Reques
 		writer.Header().Set(retryAfterHeader, retryAfterSeconds)
 		h.writeProblem(writer, http.StatusServiceUnavailable, "authentication temporarily unavailable")
 	default:
-		if outcome == authOutcomeAccountMismatch {
+		status, title := http.StatusUnauthorized, "authentication required"
+
+		switch outcome {
+		case authOutcomeAccountMismatch:
 			record.setReason(reasonBearerAccountMismatch)
-		} else {
+		case authOutcomeScope:
+			record.setReason(reasonScope)
+
+			status, title = http.StatusForbidden, "insufficient scope"
+		default:
 			record.setReason(reasonAuth)
 		}
 
-		for _, challenge := range h.auth.challenges(outcome, bearerAttempt(request)) {
+		for _, challenge := range h.auth.challenges(outcome, request, target) {
 			writer.Header().Add(authenticateHeader, challenge)
 		}
 
-		h.writeProblem(writer, http.StatusUnauthorized, "authentication required")
+		h.writeProblem(writer, status, title)
 	}
 
 	return principal{}, false

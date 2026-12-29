@@ -19,6 +19,8 @@ package jmap
 import (
 	"cmp"
 	"context"
+	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -38,6 +40,7 @@ const (
 	reasonNoBackend             = "no_backend"
 	reasonNotFound              = "not_found"
 	reasonRouting               = "routing"
+	reasonScope                 = "insufficient_scope"
 	reasonTemporaryFailure      = "temporary_failure"
 	reasonTimeout               = "timeout"
 	reasonUnavailable           = "unavailable"
@@ -137,6 +140,7 @@ func (r *requestRecord) failure() string {
 func (r *requestRecord) adopt(derived *requestRecord) {
 	r.shardTag, r.routingSource = derived.shardTag, derived.routingSource
 	r.backendIdentifier, r.backendStatus = derived.backendIdentifier, derived.backendStatus
+	r.pool = derived.pool
 }
 
 // recordRequest emits one jmap.request event without credentials, paths or account names.
@@ -200,12 +204,11 @@ func requestLogLevel(reason string, status int) string {
 
 // boundedMethod keeps the logged HTTP method within the standard vocabulary.
 func boundedMethod(method string) string {
-	switch method {
-	case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS":
+	if method == http.MethodPatch || slices.Contains(davMethods, method) {
 		return method
-	default:
-		return "other"
 	}
+
+	return "other"
 }
 
 // recordSessionURLMismatch reports a session resource that advertises URLs outside the public origin.

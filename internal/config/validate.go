@@ -888,6 +888,7 @@ func validateDirector(director DirectorConfig, authorities map[string]AuthorityC
 		case protocolJMAP:
 			validateJMAPListener(path+".jmap", listener, authority, authorityOK, problems)
 			validateJMAPServices(path+".jmap.services", listener, director, problems)
+			validateJMAPDAV(path+".jmap.dav", listener, director, problems)
 		}
 		if strings.TrimSpace(listener.TLS.Mode) == "" {
 			addProblem(problems, path+".tls.mode is required")

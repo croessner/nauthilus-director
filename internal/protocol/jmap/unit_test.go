@@ -23,6 +23,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -76,13 +77,13 @@ func TestAuthCacheExpiresEvictsAndSeparatesClients(t *testing.T) {
 	}
 
 	cred := credential{scheme: schemeBasic, username: testAccount, secret: nauthilus.NewSecret(testPassword)}
-	keyA := cache.key(cred, "192.0.2.1")
+	keyA := cache.key(cred, "192.0.2.1", Protocol)
 
-	if keyA == cache.key(cred, "192.0.2.2") {
+	if keyA == cache.key(cred, "192.0.2.2", Protocol) {
 		t.Fatal("cache key must depend on the client address")
 	}
 
-	if keyA == cache.key(credential{scheme: schemeBasic, username: testAccount, secret: nauthilus.NewSecret("other")}, "192.0.2.1") {
+	if keyA == cache.key(credential{scheme: schemeBasic, username: testAccount, secret: nauthilus.NewSecret("other")}, "192.0.2.1", Protocol) {
 		t.Fatal("cache key must depend on the secret")
 	}
 
@@ -108,14 +109,14 @@ func TestAuthCacheExpiresEvictsAndSeparatesClients(t *testing.T) {
 	}
 
 	for index, client := range []string{"192.0.2.10", "192.0.2.11", "192.0.2.12"} {
-		cache.put(cache.key(cred, client), principal{account: testAccount})
+		cache.put(cache.key(cred, client, Protocol), principal{account: testAccount})
 
 		if cache.len() > 2 {
 			t.Fatalf("cache size %d after %d inserts exceeds the bound", cache.len(), index+1)
 		}
 	}
 
-	if _, ok := cache.get(cache.key(cred, "192.0.2.10")); ok {
+	if _, ok := cache.get(cache.key(cred, "192.0.2.10", Protocol)); ok {
 		t.Fatal("least recently used entry was not evicted")
 	}
 }
@@ -211,13 +212,17 @@ func TestHealthCheckerProbesWithProxyHeader(t *testing.T) {
 func TestChallengesMarkInvalidTokenOnlyForBearer(t *testing.T) {
 	auth := &authenticator{basicEnabled: true, bearerEnabled: true, cfg: Config{Settings: config.JMAPListenerConfig{Auth: config.JMAPAuthConfig{Realm: "jmap"}}}}
 
-	for _, value := range auth.challenges(authOutcomeMalformed, false) {
+	request := &http.Request{Header: http.Header{}, URL: &url.URL{Path: pathAPI}}
+
+	for _, value := range auth.challenges(authOutcomeMalformed, request, endpointAPI) {
 		if strings.Contains(value, "invalid_token") {
 			t.Fatalf("basic failure challenge = %q", value)
 		}
 	}
 
-	if got := strings.Join(auth.challenges(authOutcomeRejected, true), ";"); !strings.Contains(got, `error="invalid_token"`) {
+	request.Header.Set(authorizationHeader, "Bearer x")
+
+	if got := strings.Join(auth.challenges(authOutcomeRejected, request, endpointAPI), ";"); !strings.Contains(got, `error="invalid_token"`) {
 		t.Fatalf("bearer failure challenges = %q", got)
 	}
 }
@@ -232,14 +237,14 @@ func TestRequestContextReportsFrontendTLS(t *testing.T) {
 		t.Fatalf("build cleartext request: %v", err)
 	}
 
-	if got := auth.requestContext(cleartext, "plain").TLS; got != "" {
+	if got := auth.requestContext(cleartext, Protocol, "plain").TLS; got != "" {
 		t.Fatalf("cleartext TLS = %q, want empty", got)
 	}
 
 	encrypted := cleartext.Clone(cleartext.Context())
 	encrypted.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, CipherSuite: tls.TLS_AES_128_GCM_SHA256}
 
-	requestContext := auth.requestContext(encrypted, "plain")
+	requestContext := auth.requestContext(encrypted, Protocol, "plain")
 	if requestContext.TLS != "on" || requestContext.TLSProtocol != "TLS1.3" {
 		t.Fatalf("TLS context = %q/%q, want on/TLS1.3", requestContext.TLS, requestContext.TLSProtocol)
 	}

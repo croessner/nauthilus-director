@@ -1103,11 +1103,34 @@ Secrets are file paths only; the file must be readable when the listener
 starts, errors name the setting but never the path or content, and the file is
 read again for every introspection.
 .TP
+.B auth.bearer.accepted_resources
+Resource indicators whose tokens JMAP accepts besides those of the binding.
+Default: none.
+.TP
+.B auth.bearer.require_subject
+Compare the subject of a token with the unique user ID of the lookup for the
+mail login too.
+Services with a
+.B protocol
+and DAV entrances always do.
+Default:
+.BR false .
+.TP
+.BR auth.bearer.metadata.enabled ,\  auth.bearer.metadata.authorization_servers
+Publish the metadata of RFC 9728 for every address below the entrances and name
+it in the Bearer challenges.
+Needs
+.B public_base_url
+without a path and at least one login server.
+The addresses of the entrances are then accepted as resources of tokens.
+Default:
+.BR false .
+.TP
 .B auth.cache.ttl
 Lifetime of the process-local cache of successful authentication results.
 Entries are keyed by an HMAC, under a random per-process key, of the scheme,
-credential and client address; rejected and failed credentials are never
-cached.
+credential, client address and entrance; rejected and failed credentials are
+never cached, nor are passwords the authority marks as revocable.
 Default:
 .BR 30s ;
 maximum
@@ -1176,6 +1199,35 @@ bounds one API request (default 5m).
 Only with services does the Director read JMAP method calls: it sends each call
 to its owner and joins sessions, responses and event streams.
 Default: none.
+.TP
+.BR services.<name>.protocol ,\  services.<name>.required_scopes ,\  services.<name>.blob_prefix
+With
+.B protocol
+the service has a login area of its own at the authority, so accounts and
+credentials that are not good for mail can use it.
+A token then needs one of
+.BR required_scopes .
+Downloads of blob IDs that begin with
+.B blob_prefix
+go to the service.
+Default: the service belongs to the mail login.
+.TP
+.BR dav.caldav ,\  dav.carddav
+Forward the tree
+.B /caldav/
+or
+.B /carddav/
+to the pool
+.BR backend_pool .
+.B protocol
+names the login area (default: the name of the entrance),
+.B required_scopes
+and
+.B accepted_resources
+the scopes and resource indicators of which a token needs one,
+.B timeout
+the bound for the begin of an answer (default 5m).
+Default: closed.
 .PP
 Only these paths are proxied:
 .BR /.well-known/jmap ,
@@ -1185,6 +1237,12 @@ Only these paths are proxied:
 and
 .BR /jmap/eventsource/ .
 Upload and download paths need a segment after the prefix.
+Open DAV entrances add their tree and the redirect
+.B /.well-known/caldav
+or
+.BR /.well-known/carddav ,
+metadata adds
+.BR /.well-known/oauth-protected-resource .
 Every other path, including a non-canonical spelling of an allowed one, is
 answered 404 without authentication.
 A method an endpoint does not accept, including

@@ -34,6 +34,10 @@ const (
 	endpointUpload      endpoint = "upload"
 	endpointDownload    endpoint = "download"
 	endpointEventSource endpoint = "eventsource"
+	endpointCalDAV      endpoint = config.CalDAVProtocol
+	endpointCardDAV     endpoint = config.CardDAVProtocol
+	endpointRedirect    endpoint = "redirect"
+	endpointMetadata    endpoint = "metadata"
 	endpointHealth      endpoint = "health"
 	endpointUnknown     endpoint = "unknown"
 
@@ -46,6 +50,12 @@ const (
 	allowHeader            = "Allow"
 	allowedMethodSeparator = ", "
 )
+
+// davMethods are those of WebDAV, CalDAV and CardDAV without locks.
+var davMethods = []string{
+	http.MethodOptions, http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete, http.MethodPost,
+	"PROPFIND", "PROPPATCH", "REPORT", "MKCOL", "MKCALENDAR", "COPY", "MOVE", "ACL",
+}
 
 // classifyEndpoint maps a request path onto the proxied JMAP surface or the local health path.
 //
@@ -74,6 +84,28 @@ func classifyEndpoint(requestPath string, healthPath string) endpoint {
 	}
 }
 
+// classify also knows the DAV trees and the metadata, as far as the listener has them.
+func (h *Handler) classify(requestPath string) endpoint {
+	if target := classifyEndpoint(requestPath, h.config.Settings.HealthPath); target != endpointUnknown || !canonicalPath(requestPath) {
+		return target
+	}
+
+	for target := range h.auth.dav {
+		switch root := pathTrailingSlash + string(target); {
+		case requestPath == root || strings.HasPrefix(requestPath, root+pathTrailingSlash):
+			return target
+		case requestPath == pathWellKnown+string(target):
+			return endpointRedirect
+		}
+	}
+
+	if h.config.Settings.Auth.Bearer.Metadata.Enabled && (requestPath == pathMetadata || strings.HasPrefix(requestPath, pathMetadata+pathTrailingSlash)) {
+		return endpointMetadata
+	}
+
+	return endpointUnknown
+}
+
 // canonicalPath reports whether the path equals its cleaned form, keeping one trailing slash.
 func canonicalPath(requestPath string) bool {
 	if !strings.HasPrefix(requestPath, "/") {
@@ -91,7 +123,9 @@ func canonicalPath(requestPath string) bool {
 // allowedMethods lists the HTTP methods accepted on one endpoint.
 func (e endpoint) allowedMethods() []string {
 	switch e {
-	case endpointSession, endpointDownload, endpointHealth:
+	case endpointCalDAV, endpointCardDAV, endpointRedirect:
+		return davMethods
+	case endpointSession, endpointDownload, endpointHealth, endpointMetadata:
 		return []string{http.MethodGet, http.MethodHead}
 	case endpointAPI, endpointUpload:
 		return []string{http.MethodPost}

@@ -51,6 +51,7 @@ type division struct {
 	owners  []*service // of each call
 	touched []*service // the services that a call or a capability names
 	owned   bool       // a call belongs to a service
+	denied  bool       // a capability belongs to a service that the login is not good for
 	changes int        // the runs that may change something
 }
 
@@ -65,7 +66,11 @@ func (s *serviceSet) divide(e *envelope) division {
 	}
 
 	for _, capability := range e.using {
-		touch(s.byCapability[capability])
+		if owner := s.byCapability[capability]; s.denies(owner) {
+			d.denied = true
+		} else {
+			touch(owner)
+		}
 	}
 
 	changing := false
@@ -97,7 +102,13 @@ func (h *Handler) serveAPI(call *clientCall) bool {
 		return true
 	}
 
-	parts := h.services.divide(parsed)
+	parts := call.products.divide(parsed)
+	if parts.denied {
+		h.refuseRequest(call, problemUnknown, "")
+
+		return true
+	}
+
 	if len(parts.touched) == 0 {
 		setBody(call.request, body)
 
@@ -109,14 +120,14 @@ func (h *Handler) serveAPI(call *clientCall) bool {
 		h.learnFacts(call, parts.touched)
 	}
 
-	if kind, limit := h.services.inadmissible(parsed, parts, int64(len(body))); kind != "" {
+	if kind, limit := call.products.inadmissible(parsed, parts, int64(len(body))); kind != "" {
 		h.refuseRequest(call, kind, limit)
 
 		return true
 	}
 
 	if !parts.owned {
-		rewritten, err := parsed.withUsing(h.services.using(parsed.using, nil))
+		rewritten, err := parsed.withUsing(call.products.using(parsed.using, nil))
 		if err != nil {
 			h.refuseRequest(call, problemNotRequest, "")
 
@@ -343,13 +354,22 @@ func (d *dividedRequest) serve() {
 
 // longest is the largest timeout of the products.
 func (d *dividedRequest) longest() time.Duration {
-	most := d.handler.config.Settings.Timeouts.BackendResponseHeader.Std()
+	most := d.leadTimeout()
 
 	for _, owner := range d.parts.touched {
 		most = max(most, owner.timeout)
 	}
 
 	return most
+}
+
+// leadTimeout is the timeout of the lead.
+func (d *dividedRequest) leadTimeout() time.Duration {
+	if lead := d.call.products.leading(); lead != nil {
+		return lead.timeout
+	}
+
+	return d.handler.config.Settings.Timeouts.BackendResponseHeader.Std()
 }
 
 // resolve prepares the calls of one run with the results of the earlier ones.
@@ -418,14 +438,14 @@ func (d *dividedRequest) exchange(owner *service, calls []invocation, created ma
 		created = map[string]string{}
 	}
 
-	body, err := d.envelope.request(d.handler.services.using(d.envelope.using, owner), calls, created)
+	body, err := d.envelope.request(d.call.products.using(d.envelope.using, owner), calls, created)
 	if err != nil {
 		record.notSent = true
 
 		return got, parsed, record
 	}
 
-	timeout := d.handler.config.Settings.Timeouts.BackendResponseHeader.Std()
+	timeout := d.leadTimeout()
 
 	if owner != nil {
 		timeout = owner.timeout
@@ -447,7 +467,7 @@ func (d *dividedRequest) exchange(owner *service, calls []invocation, created ma
 	// The record is there before anything is sent, because the proxy may leave with a panic.
 	got.fill(func() {
 		if owner == nil {
-			d.handler.toPrimary(d.call, request, record, got)
+			d.handler.toLead(d.call, request, record, got)
 		} else {
 			d.handler.toService(d.call, owner, request, record, got, func() bool {
 				parsed = parseAnswer(got)

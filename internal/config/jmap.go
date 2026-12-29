@@ -50,7 +50,6 @@ const (
 	jmapDefaultServiceTimeout        = 5 * time.Minute
 	jmapMaxCacheTTL                  = 10 * time.Minute
 	jmapMaxPrivateKeyFileBytes       = 64 * 1024
-	jmapPathWellKnown                = "/.well-known/jmap"
 	jmapPathPrefix                   = "/jmap/"
 	jmapListenerPoolOwner            = "the listener's pool"
 	jmapCapabilityCore               = "urn:ietf:params:jmap:core"
@@ -69,6 +68,8 @@ type JMAPListenerConfig struct {
 	EventSource   JMAPEventSourceConfig `mapstructure:"event_source" yaml:"event_source"`
 	// Services names the products besides the listener's own pool that own part of the JMAP surface.
 	Services map[string]JMAPServiceConfig `mapstructure:"services" yaml:"services,omitempty"`
+	// DAV names the CalDAV and CardDAV entrances next to JMAP.
+	DAV JMAPDAVConfig `mapstructure:"dav" yaml:"dav,omitempty"`
 }
 
 // JMAPServiceConfig gives the capabilities and data types of one JMAP listener to another product.
@@ -77,6 +78,12 @@ type JMAPServiceConfig struct {
 	Capabilities []string `mapstructure:"capabilities" yaml:"capabilities"`
 	DataTypes    []string `mapstructure:"data_types" yaml:"data_types"`
 	Timeout      Duration `mapstructure:"timeout" yaml:"timeout"`
+	// Protocol names the login area of the service at the authority. Without one the service belongs to the mail login.
+	Protocol string `mapstructure:"protocol" yaml:"protocol,omitempty"`
+	// RequiredScopes lists the scopes of which a token needs one for a service with its own protocol.
+	RequiredScopes []string `mapstructure:"required_scopes" yaml:"required_scopes,omitempty"`
+	// BlobPrefix is what the blob IDs of the service begin with; downloads of such IDs go to it.
+	BlobPrefix string `mapstructure:"blob_prefix" yaml:"blob_prefix,omitempty"`
 }
 
 // JMAPAuthConfig selects the HTTP authentication schemes accepted by one JMAP listener.
@@ -98,12 +105,17 @@ type JMAPBasicAuthConfig struct {
 // audience, resource, scope and account-claim policy is owned by the JMAP listener and never
 // inherited from the mail SASL bearer policy of the authority.
 type JMAPBearerAuthConfig struct {
-	Enabled             bool                              `mapstructure:"enabled" yaml:"enabled"`
-	RequiredAudience    string                            `mapstructure:"required_audience" yaml:"required_audience"`
-	RequiredResource    string                            `mapstructure:"required_resource" yaml:"required_resource"`
-	RequiredScope       string                            `mapstructure:"required_scope" yaml:"required_scope"`
-	AccountClaim        string                            `mapstructure:"account_claim" yaml:"account_claim"`
-	TokenBinding        string                            `mapstructure:"token_binding" yaml:"token_binding"`
+	Enabled          bool   `mapstructure:"enabled" yaml:"enabled"`
+	RequiredAudience string `mapstructure:"required_audience" yaml:"required_audience"`
+	RequiredResource string `mapstructure:"required_resource" yaml:"required_resource"`
+	RequiredScope    string `mapstructure:"required_scope" yaml:"required_scope"`
+	AccountClaim     string `mapstructure:"account_claim" yaml:"account_claim"`
+	TokenBinding     string `mapstructure:"token_binding" yaml:"token_binding"`
+	// AcceptedResources lists resource indicators whose tokens JMAP accepts besides those of the binding.
+	AcceptedResources []string `mapstructure:"accepted_resources" yaml:"accepted_resources,omitempty"`
+	// RequireSubject also compares the subject of a token with the unique user ID of the mail login's lookup.
+	RequireSubject      bool                              `mapstructure:"require_subject" yaml:"require_subject,omitempty"`
+	Metadata            JMAPBearerMetadataConfig          `mapstructure:"metadata" yaml:"metadata,omitempty"`
 	IntrospectionClient ListenerIntrospectionClientConfig `mapstructure:"introspection_client" yaml:"introspection_client"`
 }
 
@@ -179,6 +191,8 @@ func (j JMAPListenerConfig) Normalize() JMAPListenerConfig {
 		j.Services = services
 	}
 
+	j.DAV = j.DAV.normalize()
+
 	return j
 }
 
@@ -187,6 +201,9 @@ func (s JMAPServiceConfig) normalize() JMAPServiceConfig {
 	s.BackendPool = strings.TrimSpace(s.BackendPool)
 	s.Capabilities = trimmedValues(s.Capabilities)
 	s.DataTypes = trimmedValues(s.DataTypes)
+	s.RequiredScopes = trimmedValues(s.RequiredScopes)
+	s.Protocol = strings.ToLower(strings.TrimSpace(s.Protocol))
+	s.BlobPrefix = strings.TrimSpace(s.BlobPrefix)
 
 	if s.Timeout == 0 {
 		s.Timeout = NewDuration(jmapDefaultServiceTimeout)
@@ -223,6 +240,8 @@ func (a JMAPAuthConfig) normalize() JMAPAuthConfig {
 	a.Bearer.AccountClaim = strings.TrimSpace(a.Bearer.AccountClaim)
 	a.Bearer.TokenBinding = normalizedTokenBinding(a.Bearer.TokenBinding)
 	a.Bearer.IntrospectionClient = a.Bearer.IntrospectionClient.normalize()
+	a.Bearer.AcceptedResources = trimmedValues(a.Bearer.AcceptedResources)
+	a.Bearer.Metadata.AuthorizationServers = trimmedValues(a.Bearer.Metadata.AuthorizationServers)
 
 	if a.Cache.TTL == 0 {
 		a.Cache.TTL = NewDuration(jmapDefaultCacheTTL)
@@ -300,6 +319,7 @@ func validateJMAPListener(path string, listener ListenerConfig, authority Author
 	validateJMAPPublicBaseURL(path+".public_base_url", jmap.PublicBaseURL, problems)
 	validateJMAPHealthPath(path+".health_path", jmap.HealthPath, problems)
 	validateJMAPAuth(path+".auth", jmap.Auth, authority, authorityKnown, problems)
+	validateJMAPMetadata(path+".auth.bearer.metadata", jmap, problems)
 	validateJMAPRouting(path+".routing", jmap.Routing, problems)
 	validateJMAPLimits(path+".limits", jmap.Limits, problems)
 	requirePositiveDuration(path+".timeouts.read_header", jmap.Timeouts.ReadHeader, problems)
@@ -335,8 +355,12 @@ func validateJMAPHealthPath(path string, value string, problems *[]string) {
 		return
 	}
 
-	if value == jmapPathWellKnown || strings.HasPrefix(value, jmapPathPrefix) || value == strings.TrimSuffix(jmapPathPrefix, "/") {
-		addProblem(problems, path+" must not overlap the proxied JMAP paths")
+	for _, prefix := range []string{wellKnownPathPrefix, jmapPathPrefix, caldavPathPrefix, carddavPathPrefix} {
+		if strings.HasPrefix(value+"/", prefix) {
+			addProblem(problems, path+" must not overlap the proxied JMAP, CalDAV and CardDAV paths")
+
+			return
+		}
 	}
 }
 
@@ -386,6 +410,7 @@ func validateJMAPBearer(path string, bearer JMAPBearerAuthConfig, authority Auth
 		validateOIDCTokenBinding(path, bearer.RequiredAudience, bearer.RequiredResource, problems)
 	}
 
+	validateAcceptedResources(path, bearer.AcceptedResources, problems)
 	validateBearerAccountClaim(path+".account_claim", bearer.AccountClaim, problems)
 	validateListenerIntrospectionClient(
 		path,
@@ -451,19 +476,11 @@ func validateJMAPServices(path string, listener ListenerConfig, director Directo
 		}
 
 		validateJMAPSubmissionOwner(servicePath, service, problems)
-
-		if service.BackendPool == listener.BackendPool {
-			addProblem(problems, servicePath+".backend_pool must differ from the listener's pool")
-		}
-
-		for _, identifier := range director.BackendPools[service.BackendPool].Backends {
-			if service.BackendPool != listener.BackendPool && slices.Contains(director.BackendPools[listener.BackendPool].Backends, identifier) {
-				addProblem(problems, servicePath+".backend_pool shares backend "+identifier+" with the listener's pool")
-			}
-		}
-
-		validateJMAPServicePool(servicePath+".backend_pool", service.BackendPool, director, problems)
+		validateJMAPServiceLogin(servicePath, service, listener.JMAP.Auth, problems)
+		validateJMAPServicePool(servicePath+".backend_pool", service.BackendPool, listener.BackendPool, director, problems)
 	}
+
+	validateJMAPBlobPrefixes(path, listener.JMAP.Services, problems)
 }
 
 // validateJMAPSubmissionOwner keeps the submission capability and its data types together.
@@ -503,8 +520,18 @@ func claimJMAPNames(path string, owner string, names []string, owners map[string
 	}
 }
 
-// validateJMAPServicePool requires a JMAP pool whose backends all serve every account.
-func validateJMAPServicePool(path string, name string, director DirectorConfig, problems *[]string) {
+// validateJMAPServicePool requires a JMAP pool besides the listener's own whose backends all serve every account.
+func validateJMAPServicePool(path string, name string, listenerPool string, director DirectorConfig, problems *[]string) {
+	if name == listenerPool {
+		addProblem(problems, path+" must differ from the listener's pool")
+	}
+
+	for _, identifier := range director.BackendPools[name].Backends {
+		if name != listenerPool && slices.Contains(director.BackendPools[listenerPool].Backends, identifier) {
+			addProblem(problems, path+" shares backend "+identifier+" with the listener's pool")
+		}
+	}
+
 	pool, ok := director.BackendPools[name]
 	if !ok {
 		addProblem(problems, path+" references unknown pool "+name)

@@ -34,19 +34,18 @@ import (
 )
 
 const (
-	schemeBasic               = "basic"
-	schemeBearer              = "bearer"
-	methodPlain               = "plain"
-	methodBearer              = "bearer"
-	methodIdentityLookup      = nauthilus.IdentityLookupMethod
-	maxBasicUsernameBytes     = 512
-	maxBasicPasswordBytes     = 4096
-	defaultMaxBearerBytes     = 16384
-	maxUserAgentBytes         = 256
-	defaultAuthorityTimeout   = 10 * time.Second
-	authorizationHeader       = "Authorization"
-	authenticateHeader        = "WWW-Authenticate"
-	bearerInvalidTokenPostfix = `, error="invalid_token"`
+	schemeBasic             = "basic"
+	schemeBearer            = "bearer"
+	methodPlain             = "plain"
+	methodBearer            = "bearer"
+	methodIdentityLookup    = nauthilus.IdentityLookupMethod
+	maxBasicUsernameBytes   = 512
+	maxBasicPasswordBytes   = 4096
+	defaultMaxBearerBytes   = 16384
+	maxUserAgentBytes       = 256
+	defaultAuthorityTimeout = 10 * time.Second
+	authorizationHeader     = "Authorization"
+	authenticateHeader      = "WWW-Authenticate"
 )
 
 // authOutcome classifies one request authentication attempt with bounded values.
@@ -60,8 +59,10 @@ const (
 	authOutcomeRejected      authOutcome = "rejected"
 	// authOutcomeAccountMismatch refuses a valid token whose identity lookup names another account.
 	authOutcomeAccountMismatch authOutcome = "account_mismatch"
-	authOutcomeTempfail        authOutcome = "tempfail"
-	authOutcomeNone            authOutcome = "none"
+	// authOutcomeScope refuses a valid token without a scope for anything behind the entrance.
+	authOutcomeScope    authOutcome = "insufficient_scope"
+	authOutcomeTempfail authOutcome = "tempfail"
+	authOutcomeNone     authOutcome = "none"
 )
 
 // credential is one parsed Authorization header; its secret parts are never logged.
@@ -76,6 +77,12 @@ type principal struct {
 	account    string
 	attributes map[string][]string
 	scheme     string
+	// mail reports a login that is good for the mail store and the services without a protocol of their own.
+	mail bool
+	// services names the services with a protocol of their own that the login is good for.
+	services []string
+	// noStore forbids to keep the login, because its password can be revoked at any time.
+	noStore bool
 }
 
 // authenticator turns Authorization headers into principals through Nauthilus and the cache.
@@ -86,6 +93,8 @@ type authenticator struct {
 	bearerEnabled  bool
 	maxBearerBytes int
 	timeout        time.Duration
+	jmap           entrance
+	dav            map[endpoint]entrance
 }
 
 // newAuthenticator validates the configured schemes against the supplied authority clients.
@@ -121,18 +130,21 @@ func newAuthenticator(cfg Config) (*authenticator, error) {
 		bearerEnabled:  auth.Bearer.Enabled,
 		maxBearerBytes: maxBearer,
 		timeout:        timeout,
+		jmap:           newJMAPEntrance(cfg.Settings),
+		dav:            newDAVEntrances(cfg.Settings),
 	}, nil
 }
 
-// authenticate resolves the request principal, consulting the cache before the authority.
-func (a *authenticator) authenticate(ctx context.Context, request *http.Request) (principal, authOutcome) {
+// authenticate resolves the request principal for one entrance, consulting the cache before the authority.
+func (a *authenticator) authenticate(ctx context.Context, request *http.Request, target endpoint) (principal, authOutcome) {
 	cred, outcome := a.parseCredential(request.Header.Values(authorizationHeader))
 	if outcome != "" {
 		return principal{}, outcome
 	}
 
 	clientIP := requestClientIP(request)
-	key := a.cache.key(cred, clientIP)
+	asked := a.entrance(target)
+	key := a.cache.key(cred, clientIP, asked.name)
 
 	if cached, ok := a.cache.get(key); ok {
 		return cached, authOutcomeCached
@@ -141,8 +153,8 @@ func (a *authenticator) authenticate(ctx context.Context, request *http.Request)
 	authCtx, cancel := context.WithTimeout(ctx, a.timeout)
 	defer cancel()
 
-	resolved, outcome := a.authenticateWithAuthority(authCtx, request, cred)
-	if outcome == authOutcomeAuthenticated {
+	resolved, outcome := asked.authenticate(authCtx, a, request, cred)
+	if outcome == authOutcomeAuthenticated && !resolved.noStore {
 		a.cache.put(key, resolved)
 	}
 
@@ -223,66 +235,6 @@ func printableToken(token string) bool {
 	return true
 }
 
-// authenticateWithAuthority asks Nauthilus for a decision on one uncached credential.
-func (a *authenticator) authenticateWithAuthority(ctx context.Context, request *http.Request, cred credential) (principal, authOutcome) {
-	switch cred.scheme {
-	case schemeBasic:
-		return a.authenticateBasic(ctx, request, cred)
-	case schemeBearer:
-		return a.authenticateBearer(ctx, request, cred)
-	default:
-		return principal{}, authOutcomeMalformed
-	}
-}
-
-// authenticateBasic verifies username and password through the Nauthilus password path.
-func (a *authenticator) authenticateBasic(ctx context.Context, request *http.Request, cred credential) (principal, authOutcome) {
-	requestContext := a.requestContext(request, methodPlain)
-	requestContext.Username = cred.username
-
-	result, err := a.cfg.Authenticator.Authenticate(ctx, nauthilus.AuthRequest{
-		Context:    requestContext,
-		Credential: cred.secret,
-	})
-
-	return principalFromResult(result, err, schemeBasic)
-}
-
-// authenticateBearer introspects the token with the listener policy and resolves its account.
-func (a *authenticator) authenticateBearer(ctx context.Context, request *http.Request, cred credential) (principal, authOutcome) {
-	introspection, err := a.cfg.BearerIntrospector.Introspect(ctx, nauthilus.BearerIntrospectionRequest{
-		Context:       a.requestContext(request, methodBearer),
-		Mechanism:     methodBearer,
-		Protocol:      Protocol,
-		ListenerName:  a.cfg.ListenerName,
-		AuthorityName: a.cfg.AuthorityName,
-		BearerToken:   cred.secret,
-	})
-
-	tokenPrincipal, outcome := principalFromResult(introspection, err, schemeBearer)
-	if outcome != authOutcomeAuthenticated {
-		return principal{}, outcome
-	}
-
-	lookupContext := a.requestContext(request, methodIdentityLookup)
-	lookupContext.Username = tokenPrincipal.account
-
-	lookup, err := a.cfg.IdentityLookuper.LookupIdentity(ctx, nauthilus.IdentityLookupRequest{Context: lookupContext})
-
-	identity, outcome := principalFromResult(lookup, err, schemeBearer)
-	if outcome != authOutcomeAuthenticated {
-		return principal{}, outcome
-	}
-
-	// The token account is authoritative for identity: the lookup only contributes routing
-	// attributes and must confirm the same canonical account, never replace it.
-	if identity.account != tokenPrincipal.account {
-		return principal{}, authOutcomeAccountMismatch
-	}
-
-	return identity, authOutcomeAuthenticated
-}
-
 // principalFromResult maps one authority result into a principal or a bounded outcome.
 func principalFromResult(result nauthilus.AuthResult, err error, scheme string) (principal, authOutcome) {
 	if err != nil {
@@ -296,7 +248,7 @@ func principalFromResult(result nauthilus.AuthResult, err error, scheme string) 
 			return principal{}, authOutcomeTempfail
 		}
 
-		return principal{account: account, attributes: cloneAttributes(result.Attributes), scheme: scheme}, authOutcomeAuthenticated
+		return principal{account: account, attributes: cloneAttributes(result.Attributes), scheme: scheme, noStore: result.NoStore}, authOutcomeAuthenticated
 	case nauthilus.DecisionRejected:
 		return principal{}, authOutcomeRejected
 	default:
@@ -305,7 +257,7 @@ func principalFromResult(result nauthilus.AuthResult, err error, scheme string) 
 }
 
 // requestContext builds the secret-free Nauthilus context for one HTTP request.
-func (a *authenticator) requestContext(request *http.Request, method string) nauthilus.RequestContext {
+func (a *authenticator) requestContext(request *http.Request, protocol string, method string) nauthilus.RequestContext {
 	clientIP, clientPort := splitHostPort(request.RemoteAddr)
 	localIP, localPort := "", ""
 
@@ -319,7 +271,7 @@ func (a *authenticator) requestContext(request *http.Request, method string) nau
 		LocalIP:    localIP,
 		LocalPort:  localPort,
 		UserAgent:  boundedUserAgent(request.UserAgent()),
-		Protocol:   Protocol,
+		Protocol:   protocol,
 		Method:     method,
 	}
 
@@ -328,28 +280,6 @@ func (a *authenticator) requestContext(request *http.Request, method string) nau
 	}
 
 	return tlscontext.Apply(requestContext, true, *request.TLS, true)
-}
-
-// challenges returns the WWW-Authenticate values for one refused request; invalid_token is added
-// only when the refused credential was a Bearer token.
-func (a *authenticator) challenges(outcome authOutcome, bearerAttempt bool) []string {
-	realm := `realm="` + a.cfg.Settings.Auth.Realm + `"`
-
-	values := make([]string, 0, 2)
-	if a.basicEnabled {
-		values = append(values, `Basic `+realm+`, charset="UTF-8"`)
-	}
-
-	if a.bearerEnabled {
-		bearer := `Bearer ` + realm
-		if bearerAttempt && (outcome == authOutcomeRejected || outcome == authOutcomeMalformed || outcome == authOutcomeAccountMismatch) {
-			bearer += bearerInvalidTokenPostfix
-		}
-
-		values = append(values, bearer)
-	}
-
-	return values
 }
 
 // bearerAttempt reports whether the request presented a Bearer credential.

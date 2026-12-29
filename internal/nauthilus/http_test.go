@@ -93,6 +93,32 @@ func TestHTTPAuthenticateSendsStrictNauthilusJSON(t *testing.T) {
 	}
 }
 
+// TestHTTPAuthenticateNamesFurtherProtocols verifies the fields of a check for several protocols.
+func TestHTTPAuthenticateNamesFurtherProtocols(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if further, _ := decodeJSONMap(t, request)["further_protocols"].([]any); len(further) != 1 || further[0] != "caldav" {
+			t.Errorf("further protocols = %v", further)
+		}
+
+		writer.Header().Set("Content-Type", defaultHTTPContentType)
+		_, _ = writer.Write([]byte(`{"ok":true,"account_field":"mail","unique_user_id_field":"uid","attributes":{"mail":["alice"],"uid":["u-1"]},"accepted_protocols":["caldav"],"no_store":true}`))
+	}))
+	defer server.Close()
+
+	result, err := newTestHTTPClient(t, server.URL+"/api/v1/auth/json", nil).Authenticate(context.Background(), AuthRequest{
+		Context:          RequestContext{Username: "alice", Protocol: "jmap", Method: "plain"},
+		Credential:       NewSecret("x"),
+		FurtherProtocols: []string{"caldav"},
+	})
+	if err != nil {
+		t.Fatalf("Authenticate returned error: %v", err)
+	}
+
+	if result.Subject != "u-1" || !result.NoStore || len(result.AcceptedProtocols) != 1 || result.AcceptedProtocols[0] != "caldav" {
+		t.Fatalf("result = %#v", result)
+	}
+}
+
 // TestHTTPLookupIdentityUsesNoAuthMode verifies the no-auth lookup boundary.
 func TestHTTPLookupIdentityUsesNoAuthMode(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {

@@ -300,6 +300,7 @@ func newProtoAuthRequest(request *GRPCAuthRequest) *authv1.AuthRequest {
 		SslFingerprint:     request.TLSFingerprint,
 		OidcCid:            request.OIDCCID,
 		AuthLoginAttempt:   request.AuthLoginAttempt,
+		FurtherProtocols:   request.FurtherProtocols,
 	}
 }
 
@@ -385,6 +386,10 @@ func grpcAuthResponseFromProto(response *authv1.AuthResponse) *GRPCAuthResponse 
 		StatusMessage:  response.StatusMessage,
 		Error:          response.Error,
 		BackendRefName: backendRefName,
+
+		UniqueUserIDField: response.UniqueUserIdField,
+		AcceptedProtocols: response.AcceptedProtocols,
+		NoStore:           response.NoStore,
 	}
 }
 

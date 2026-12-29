@@ -18,6 +18,15 @@ package nauthilus
 
 import "strings"
 
+// responseSubject returns the single value of the attribute that holds the unique user ID, or nothing.
+func responseSubject(field string, attributes map[string][]string) string {
+	if values := attributes[strings.TrimSpace(field)]; len(values) == 1 {
+		return strings.TrimSpace(values[0])
+	}
+
+	return ""
+}
+
 // responseAccount resolves the authenticated account from the Nauthilus account-field attribute.
 func responseAccount(operation authOperation, accountField string, attributes map[string][]string) (string, error) {
 	field := strings.TrimSpace(accountField)

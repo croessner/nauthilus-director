@@ -48,6 +48,7 @@ type GRPCAuthRequest struct {
 	RequestContext
 	Password         Secret
 	AuthLoginAttempt uint32
+	FurtherProtocols []string
 }
 
 // GRPCLookupIdentityRequest mirrors the AuthService LookupIdentity request fields.
@@ -72,6 +73,10 @@ type GRPCAuthResponse struct {
 	StatusMessage  string
 	Error          string
 	BackendRefName string
+	// UniqueUserIDField names the attribute that holds the unique user ID.
+	UniqueUserIDField string
+	AcceptedProtocols []string
+	NoStore           bool
 }
 
 // GRPCListAccountsResponse mirrors AuthService list-accounts response data.
@@ -170,6 +175,7 @@ func newGRPCAuthRequest(request AuthRequest) *GRPCAuthRequest {
 		RequestContext:   request.Context,
 		Password:         request.Credential,
 		AuthLoginAttempt: uint32(request.AuthLoginAttempt),
+		FurtherProtocols: request.FurtherProtocols,
 	}
 }
 
@@ -226,13 +232,11 @@ func mapGRPCAuthSuccess(
 		return resultWithDecision(DecisionTemporaryFailure, "", "", "", nil), err
 	}
 
-	return resultWithDecision(
-		DecisionAuthenticated,
-		account,
-		response.Session,
-		statusMessage,
-		response.Attributes,
-	), nil
+	result := resultWithDecision(DecisionAuthenticated, account, response.Session, statusMessage, response.Attributes)
+	result.Subject = responseSubject(response.UniqueUserIDField, response.Attributes)
+	result.AcceptedProtocols, result.NoStore = response.AcceptedProtocols, response.NoStore
+
+	return result, nil
 }
 
 // mapGRPCListAccountsResponse maps AuthService account-listing data.

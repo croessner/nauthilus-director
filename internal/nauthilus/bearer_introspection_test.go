@@ -328,6 +328,42 @@ func TestSASLBearerIntrospectionPolicyMapping(t *testing.T) {
 	}
 }
 
+// TestSASLBearerRequestPolicy verifies the resources of a request, whose scopes are left to the caller.
+func TestSASLBearerRequestPolicy(t *testing.T) {
+	const resource = "https://mail.example.test/caldav/"
+
+	for _, test := range []struct {
+		audience string
+		policy   BearerPolicy
+		want     string
+	}{
+		{audience: resource, policy: BearerPolicy{Resources: []string{resource}}, want: DecisionAuthenticated},
+		{audience: testBearerClientID, policy: BearerPolicy{Resources: []string{resource}}, want: DecisionRejected},
+		{audience: testBearerClientID, policy: BearerPolicy{Resources: []string{resource}, OrConfigured: true}, want: DecisionAuthenticated},
+		{audience: resource, policy: BearerPolicy{OrConfigured: true}, want: DecisionRejected},
+		{audience: resource, want: DecisionRejected},
+	} {
+		payload := map[string]any{"active": true, "aud": test.audience, "scope": "calendars", "account": "account-a", "sub": "u-1"}
+		server := newSASLBearerServer(t, oidcAuthMethodClientSecretBasic, payload, nil)
+		introspector := newTestSASLBearerIntrospector(t, server, testBearerIntrospectionConfig(server.URL, oidcAuthMethodClientSecretBasic))
+
+		request := testBearerRequest()
+		request.Policy = &test.policy
+
+		result, err := introspector.Introspect(context.Background(), request)
+
+		server.Close()
+
+		if err != nil || result.Decision != test.want {
+			t.Fatalf("%+v: result = %#v, error = %v, want %s", test, result, err, test.want)
+		}
+
+		if test.want == DecisionAuthenticated && (result.Subject != "u-1" || len(result.Scopes) != 1 || result.Scopes[0] != "calendars") {
+			t.Fatalf("result = %#v", result)
+		}
+	}
+}
+
 // TestSASLBearerAttributesDropUnsafeClaims keeps response mapping bounded.
 func TestSASLBearerAttributesDropUnsafeClaims(t *testing.T) {
 	payload := activeBearerPayload()
