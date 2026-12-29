@@ -18,10 +18,23 @@ package jmap
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"slices"
 	"strings"
 )
+
+const (
+	memberQueryState = "queryState"
+	collationOctet   = "i;octet"
+
+	// maxQueryParts limits how often one product is asked for more of a result.
+	maxQueryParts = 50
+)
+
+// collations are the orders of text that the director can compare by (RFC 4790 and RFC 5051), the first by default.
+var collations = []string{"", "i;ascii-casemap", "i;unicode-casemap", collationOctet}
 
 // comparator is one element of the argument "sort" (RFC 8620 section 5.5).
 type comparator struct {
@@ -53,7 +66,11 @@ func (j *jointCall) query() invocation {
 		return j.refusal(errorInvalidArgument)
 	}
 
-	all, each, failure := j.searchAll(order)
+	if slices.ContainsFunc(order, func(by comparator) bool { return !slices.Contains(collations, by.Collation) }) {
+		return j.refusal(errorUnsupportedSort)
+	}
+
+	all, failure := j.searchAll(order)
 	if failure != nil {
 		return *failure
 	}
@@ -71,7 +88,7 @@ func (j *jointCall) query() invocation {
 	}
 
 	out := document{memberAccountID: j.args[memberAccountID]}
-	out.put("queryState", each.String())
+	out.put(memberQueryState, stateOf(all.order))
 	out.put("canCalculateChanges", false)
 	out.put("position", start)
 	out.put(memberIDs, append([]string{}, ids...))
@@ -84,37 +101,40 @@ func (j *jointCall) query() invocation {
 }
 
 // searchAll unites the results of all products. A condition that a product does not know is true for none of its objects.
-func (j *jointCall) searchAll(order []comparator) (*objects, states, *invocation) {
-	all, each := &objects{byID: map[string]document{}}, j.newStates()
+func (j *jointCall) searchAll(order []comparator) (*objects, *invocation) {
+	all := &objects{byID: map[string]document{}}
 
 	var refused *invocation
 
 	found := false
 
 	for _, owner := range j.products() {
-		state, failure := j.search(owner, order, all)
+		failure := j.search(owner, order, all)
 
 		switch {
 		case failure == nil:
-			each[productName(owner)], found = state, true
+			found = true
 		case slices.Contains([]string{errorUnsupported, errorNoAccount}, kindOf(failure)):
 			refused = failure
 		default:
-			return nil, nil, failure
+			return nil, failure
 		}
 	}
 
 	if !found {
-		return nil, nil, refused
+		return nil, refused
 	}
 
-	return all, each, nil
+	return all, nil
 }
 
-// searchCalls are the query for one product and, if the result has to be put in order, a call for the properties to sort
-// by.
-func (j *jointCall) searchCalls(order []comparator) ([]invocation, error) {
+// searchCalls are the query for one product from a position on and, if the result has to be put in order, a call for the
+// properties to sort by.
+func (j *jointCall) searchCalls(order []comparator, position int) ([]invocation, error) {
 	args := document{memberAccountID: j.args[memberAccountID]}
+	if position > 0 {
+		args.put("position", position)
+	}
 
 	for _, name := range []string{memberFilter, memberSort} {
 		if value, ok := j.args[name]; ok {
@@ -143,28 +163,55 @@ func (j *jointCall) searchCalls(order []comparator) ([]invocation, error) {
 	return append(calls, invocation{name: strings.TrimSuffix(j.call.name, verbQuery) + verbGet, args: raw, id: "1"}), err
 }
 
-// search asks one product for its result and adds it. It returns the state of the result.
-func (j *jointCall) search(owner *service, order []comparator, all *objects) (string, *invocation) {
-	calls, err := j.searchCalls(order)
+// search asks one product for its whole result and adds it. A product may give less at once than there is; then it names
+// its limit.
+func (j *jointCall) search(owner *service, order []comparator, all *objects) *invocation {
+	state := ""
+
+	for position, parts := 0, 0; parts < maxQueryParts; parts++ {
+		part, failure := j.searchFrom(owner, order, position, all)
+		if failure != nil {
+			return failure
+		}
+
+		if parts > 0 && part.text(memberQueryState) != state {
+			break // the result changed in the meantime
+		}
+
+		count := len(part.texts(memberIDs))
+		if count == 0 || isNull(part["limit"]) {
+			return nil
+		}
+
+		state = part.text(memberQueryState)
+		position += count
+	}
+
+	return new(methodError(errorServerUnavailable, j.call.id))
+}
+
+// searchFrom adds the part of a result that begins at a position.
+func (j *jointCall) searchFrom(owner *service, order []comparator, position int, all *objects) (document, *invocation) {
+	calls, err := j.searchCalls(order, position)
 	if err != nil {
-		return "", new(methodError(errorServerFail, j.call.id))
+		return nil, new(methodError(errorServerFail, j.call.id))
 	}
 
 	answers := j.ask(owner, calls...)
 	if len(answers) == 0 {
-		return "", &invocation{}
+		return nil, &invocation{}
 	}
 
 	part, failure := readAnswer(answers[0], j.call.name)
 	if failure != nil {
-		return "", failure
+		return nil, failure
 	}
 
 	if len(calls) > 1 {
 		// More objects than a product gives at once cannot be put in order.
 		values, failure := readAnswer(answers[len(answers)-1], calls[1].name)
 		if failure != nil {
-			return "", new(methodError(errorUnsupportedSort, j.call.id))
+			return nil, new(methodError(errorUnsupportedSort, j.call.id))
 		}
 
 		all.add(values[memberList])
@@ -172,7 +219,7 @@ func (j *jointCall) search(owner *service, order []comparator, all *objects) (st
 		all.addIDs(part.texts(memberIDs))
 	}
 
-	return part.text("queryState"), nil
+	return part, nil
 }
 
 // addIDs takes objects of which only the IDs are known.
@@ -185,10 +232,26 @@ func (o *objects) addIDs(ids []string) {
 	}
 }
 
-// compareObjects compares two objects by the text of their properties, whatever the case.
+// stateOf is the state of a joined result. It changes with the objects and with their order, which can change although no
+// product sees a difference in its own part.
+func stateOf(ids []string) string {
+	sum := sha256.New()
+	for _, id := range ids {
+		sum.Write([]byte(id + "\n")) // no ID contains a line end (RFC 8620 section 1.2)
+	}
+
+	return base64.RawURLEncoding.EncodeToString(sum.Sum(nil)[:16])
+}
+
+// compareObjects compares two objects by the text of their properties.
 func compareObjects(a document, b document, order []comparator) int {
 	for _, by := range order {
-		result := cmp.Compare(strings.ToLower(a.text(by.Property)), strings.ToLower(b.text(by.Property)))
+		first, second := a.text(by.Property), b.text(by.Property)
+		if by.Collation != collationOctet {
+			first, second = strings.ToLower(first), strings.ToLower(second)
+		}
+
+		result := cmp.Compare(first, second)
 		if by.IsAscending != nil && !*by.IsAscending {
 			result = -result
 		}

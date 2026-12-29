@@ -140,7 +140,7 @@ func TestJointLeavesMailAlone(t *testing.T) {
 
 // TestJointMissingAccount joins what the one product says that has the account.
 func TestJointMissingAccount(t *testing.T) {
-	const list = `{"accountId":"D","state":"c1","notFound":[],"list":[{"id":"tom"}]}`
+	const list = `{"accountId":"D","state":"c1","notFound":[],"list":[{"id":"tom"},{"id":"b"}]}`
 	h, mail, _ := jointHarness(t, map[string]string{"Principal/get": "!accountNotFound"}, map[string]string{"Principal/get": list,
 		"Principal/changes": `{"oldState":"c1","newState":"c2","hasMoreChanges":false,"created":["b"],"updated":[],"destroyed":[]}`})
 
@@ -148,14 +148,19 @@ func TestJointMissingAccount(t *testing.T) {
 	if name != "Principal/get" {
 		t.Fatalf("answer = %s %v", name, got)
 	}
-	sameJSON(t, "list", got["list"], `[{"id":"tom"}]`)
+	sameJSON(t, "list", got["list"], `[{"id":"tom"},{"id":"b"}]`)
 
-	before := len(mail.received())
 	state, _ := got["state"].(string)
-	if name, got = callOne(t, h, usingPrincipals, "Principal/changes", `{"accountId":"D","sinceState":"`+state+`"}`); name != "Principal/changes" || len(mail.received()) != before {
+	if name, got = callOne(t, h, usingPrincipals, "Principal/changes", `{"accountId":"D","sinceState":"`+state+`"}`); name != "Principal/changes" {
 		t.Fatalf("changes = %s %v", name, got)
 	}
 	sameJSON(t, "created", got["created"], `["b"]`)
+
+	// All objects are new when the product gets the account.
+	mail.answer = scripted(map[string]string{"Principal/get": `{"accountId":"D","state":"m1","notFound":[],"list":[]}`})
+	if name, got = callOne(t, h, usingPrincipals, "Principal/changes", `{"accountId":"D","sinceState":"`+state+`"}`); name != "error" || got["type"] != errorCannotCalculate {
+		t.Fatalf("changes with a new account = %s %v", name, got)
+	}
 
 	h, _, _ = jointHarness(t, map[string]string{"Principal/get": "!accountNotFound"}, map[string]string{"Principal/get": "!accountNotFound"})
 	if name, got = callOne(t, h, usingPrincipals, "Principal/get", `{"accountId":"Z"}`); name != "error" || got["type"] != errorNoAccount {
@@ -166,19 +171,19 @@ func TestJointMissingAccount(t *testing.T) {
 // TestJointChanges joins changes and refuses a state that is not its own.
 func TestJointChanges(t *testing.T) {
 	h, _, calendar := jointHarness(t,
-		map[string]string{"ShareNotification/changes": `{"oldState":"m1","newState":"m2","hasMoreChanges":false,"created":["a","b"],"updated":[],"destroyed":["z"]}`},
-		map[string]string{"ShareNotification/changes": `{"oldState":"c1","newState":"c2","hasMoreChanges":true,"created":["n"],"updated":[],"destroyed":[]}`})
+		map[string]string{"ShareNotification/changes": `{"oldState":"m1","newState":"m2","hasMoreChanges":false,"created":["a","b","both"],"updated":["u"],"destroyed":["z","kept"]}`,
+			"ShareNotification/get": `{"state":"m2","list":[{"id":"a"},{"id":"b"},{"id":"both"},{"id":"old"}]}`},
+		map[string]string{"ShareNotification/changes": `{"oldState":"c1","newState":"c2","hasMoreChanges":false,"created":["n","both","old","short"],"updated":["u"],"destroyed":[]}`,
+			"ShareNotification/get": `{"state":"c2","list":[{"id":"n"},{"id":"both"},{"id":"kept"},{"id":"old"}]}`})
 	since := (states{"": "m1", "calendar": "c1"}).String()
 
-	_, got := callOne(t, h, usingPrincipals, "ShareNotification/changes", `{"accountId":"A","sinceState":"`+since+`","maxChanges":5}`)
+	_, got := callOne(t, h, usingPrincipals, "ShareNotification/changes", `{"accountId":"A","sinceState":"`+since+`","maxChanges":8}`)
 	sameJSON(t, "changes", got, `{"accountId":"A","oldState":"`+since+`","newState":"`+(states{"": "m2", "calendar": "c2"}).String()+`",
-		"hasMoreChanges":true,"created":["a","b","n"],"updated":[],"destroyed":["z"]}`)
-	sameJSON(t, "call to the service", lastCall(t, calendar), `{"accountId":"A","sinceState":"c1","maxChanges":2}`)
+		"hasMoreChanges":false,"created":["a","b","both","n"],"updated":["u","kept","old"],"destroyed":["z"]}`)
+	sameJSON(t, "last call to the service", lastCall(t, calendar), `{"accountId":"A","ids":["a","b","both","z","kept","n","old","short"],"properties":["id"]}`)
 
-	// The mail store alone fills the answer, so the service is not asked and its state stays.
-	_, got = callOne(t, h, usingPrincipals, "ShareNotification/changes", `{"accountId":"A","sinceState":"`+since+`","maxChanges":3}`)
-	if got["newState"] != (states{"": "m2", "calendar": "c1"}).String() || got["hasMoreChanges"] != true || len(calendar.received()) != 1 {
-		t.Fatalf("limited changes = %v", got)
+	if name, got := callOne(t, h, usingPrincipals, "ShareNotification/changes", `{"accountId":"A","sinceState":"`+since+`","maxChanges":7}`); name != "error" || got["type"] != errorCannotCalculate {
+		t.Fatalf("limited changes = %s %v", name, got)
 	}
 
 	for since, want := range map[string]string{"m1": errorCannotCalculate, (states{"": "m1"}).String(): errorCannotCalculate, "nd1.%": errorCannotCalculate} {
@@ -200,6 +205,8 @@ func TestJointQuery(t *testing.T) {
 		map[string]string{"ShareNotification/query": `{"queryState":"c","ids":["n","a"]}`,
 			"ShareNotification/get": `{"state":"c","list":[{"id":"n","created":"2026-01-02T00:00:00Z"},{"id":"a","created":"2026-01-01T00:00:00Z"}]}`})
 
+	seen := map[string]string{}
+
 	for args, want := range map[string]string{
 		``: `{"position":0,"ids":["a","b","n"]}`,
 		`,"sort":[{"property":"created","isAscending":false}],"calculateTotal":true`: `{"position":0,"ids":["b","n","a"],"total":3}`,
@@ -209,13 +216,33 @@ func TestJointQuery(t *testing.T) {
 		`,"position":9`: `{"position":3,"ids":[]}`,
 	} {
 		_, got := callOne(t, h, usingPrincipals, "ShareNotification/query", `{"accountId":"A"`+args+`}`)
-		if got["canCalculateChanges"] != false || got["queryState"] != (states{"": "m", "calendar": "c"}).String() {
+		state, _ := got["queryState"].(string)
+		if got["canCalculateChanges"] != false || state == "" {
 			t.Fatalf("query = %v", got)
 		}
+		order := "ascending"
+		switch {
+		case !strings.Contains(args, "sort"):
+			order = "none"
+		case strings.Contains(args, "false"):
+			order = "descending"
+		}
+		if known := seen[order]; known != "" && known != state {
+			t.Fatalf("query state with %s is %s and %s", args, known, state)
+		}
+		seen[order] = state
 		for _, name := range []string{"accountId", "canCalculateChanges", "queryState"} {
 			delete(got, name)
 		}
 		sameJSON(t, "query with "+args, got, want)
+	}
+
+	if seen["none"] == seen["ascending"] || seen["descending"] == seen["ascending"] {
+		t.Fatalf("the state does not follow the order: %v", seen)
+	}
+
+	if name, got := callOne(t, h, usingPrincipals, "ShareNotification/query", `{"accountId":"A","sort":[{"property":"created","collation":"i;basic"}]}`); name != "error" || got["type"] != errorUnsupportedSort {
+		t.Fatalf("unknown collation = %s %v", name, got)
 	}
 
 	if last := lastCall(t, mail); last["limit"] != nil || last["position"] != nil {
@@ -236,6 +263,38 @@ func TestJointQueryFilters(t *testing.T) {
 	h, _, _ = jointHarness(t, map[string]string{"Principal/query": "!unsupportedFilter"}, map[string]string{"Principal/query": "!unsupportedFilter"})
 	if name, got := callOne(t, h, usingPrincipals, "Principal/query", `{"accountId":"A"}`); name != "error" || got["type"] != errorUnsupported {
 		t.Fatalf("answer = %s %v", name, got)
+	}
+}
+
+// TestJointQueryInParts asks a product again that gives less at once than there is.
+func TestJointQueryInParts(t *testing.T) {
+	h, mail, _ := jointHarness(t, nil, map[string]string{"Principal/query": `{"queryState":"c","ids":["b"]}`})
+	parts := map[bool]func(string) (int, string){
+		false: scripted(map[string]string{"Principal/query": `{"queryState":"m","position":0,"ids":["a"],"limit":1}`}),
+		true:  scripted(map[string]string{"Principal/query": `{"queryState":"m","position":1,"ids":["c"]}`}),
+	}
+	mail.answer = func(body string) (int, string) { return parts[strings.Contains(body, `"position":1`)](body) }
+
+	_, got := callOne(t, h, usingPrincipals, "Principal/query", `{"accountId":"A","calculateTotal":true}`)
+	sameJSON(t, "ids", got["ids"], `["a","c","b"]`)
+
+	parts[true] = scripted(map[string]string{"Principal/query": `{"queryState":"m2","position":1,"ids":["c"]}`})
+	if name, got := callOne(t, h, usingPrincipals, "Principal/query", `{"accountId":"A"}`); name != "error" || got["type"] != errorServerUnavailable {
+		t.Fatalf("a result that changes = %s %v", name, got)
+	}
+}
+
+// TestSharersWithoutMailStore leaves everything to the service that leads.
+func TestSharersWithoutMailStore(t *testing.T) {
+	owner := &service{sharedTypes: []string{typePrincipal}}
+	set := &serviceSet{all: []*service{owner}, byCapability: map[string]*service{capabilityCalendars: owner}}
+
+	if got := set.sharersOf("Principal/get", []string{capabilityCalendars}); len(got) != 1 {
+		t.Fatalf("sharers = %v", got)
+	}
+
+	if set.lead = (&service{}); set.sharersOf("Principal/get", []string{capabilityCalendars}) != nil {
+		t.Fatal("a service shares although no mail store leads")
 	}
 }
 
@@ -261,6 +320,20 @@ func TestJointSet(t *testing.T) {
 	calendar.answer = func(string) (int, string) { return http.StatusServiceUnavailable, "{}" }
 	if name, got := callOne(t, h, usingPrincipals, "ShareNotification/set", `{"accountId":"A","destroy":["a"]}`); name != "error" || got["type"] != errorServerPartialFail {
 		t.Fatalf("second failure = %s %v", name, got)
+	}
+	mail.answer = scripted(map[string]string{"Principal/set": `{"oldState":null,"newState":"m2","updated":{"p":null}}`})
+	if name, got := callOne(t, h, usingPrincipals, "Principal/set", `{"accountId":"A","update":{"p":{"name":"x"}}}`); name != "error" || got["type"] != errorServerPartialFail {
+		t.Fatalf("failure after an update = %s %v", name, got)
+	}
+
+	// A product that does not know its old state leaves none for all, and nothing destroyed is null.
+	calendar.answer = scripted(map[string]string{"Principal/set": `{"oldState":"c1","newState":"c1","destroyed":null,"notDestroyed":{"q":{"type":"notFound"}}}`})
+	mail.answer = scripted(map[string]string{"Principal/set": `{"oldState":null,"newState":"m2","destroyed":null,"notDestroyed":{"q":{"type":"notFound"}}}`})
+	_, got = callOne(t, h, usingPrincipals, "Principal/set", `{"accountId":"A","destroy":["q"]}`)
+	sameJSON(t, "nothing destroyed", got, `{"oldState":null,"newState":"`+(states{"": "m2", "calendar": "c1"}).String()+`","destroyed":null,"notDestroyed":{"q":{"type":"notFound"}}}`)
+
+	if name, got := callOne(t, h, usingPrincipals, "Principal/get", `{"accountId":"A","ids":["a"],"#ids":{"resultOf":"q","name":"X/query","path":"/ids"}}`); name != "error" || got["type"] != errorInvalidArgument {
+		t.Fatalf("argument and reference = %s %v", name, got)
 	}
 	if name, got := callOne(t, h, usingPrincipals, "ShareNotification/set", `{"accountId":"A","#destroy":{"resultOf":"q","name":"X/query","path":"/ids"}}`); name != "error" || got["type"] != errorInvalidResultReference {
 		t.Fatalf("open reference = %s %v", name, got)
@@ -290,7 +363,7 @@ func TestJointInOrder(t *testing.T) {
 // TestSubscriptionsFollowTheMailStore gives a subscription the same ID everywhere.
 func TestSubscriptionsFollowTheMailStore(t *testing.T) {
 	const using = `"using":["urn:ietf:params:jmap:core"]`
-	h, _, calendar := jointHarness(t,
+	h, mail, calendar := jointHarness(t,
 		map[string]string{typePushSubscription + "/set": `{"created":{"k":{"id":"P1","expires":"2026-01-08T00:00:00Z"}}}`,
 			typePushSubscription + "/get": `{"list":[{"id":"P1","expires":"2026-01-08T00:00:00Z","types":null}],"notFound":[]}`},
 		map[string]string{typePushSubscription + "/set": `{"created":{"k":{"id":"P1","expires":"2026-01-07T00:00:00Z"}}}`,
@@ -302,6 +375,11 @@ func TestSubscriptionsFollowTheMailStore(t *testing.T) {
 
 	_, got = callOne(t, h, using, typePushSubscription+"/get", `{"ids":null}`)
 	sameJSON(t, "list", got["list"], `[{"id":"P1","expires":"2026-01-07T00:00:00Z","types":null}]`)
+
+	// The lead says nothing about an end that it took as it was.
+	mail.answer = scripted(map[string]string{typePushSubscription + "/set": `{"created":{"k":{"id":"P1"}}}`})
+	_, got = callOne(t, h, using, typePushSubscription+"/set", `{"create":{"k":{"url":"https://push.example.test/1","expires":"2026-01-08T00:00:00Z"}}}`)
+	sameJSON(t, "shorter end", got["created"], `{"k":{"id":"P1","expires":"2026-01-07T00:00:00Z"}}`)
 
 	// Without the service mail goes on.
 	calendar.answer = func(string) (int, string) { return http.StatusServiceUnavailable, "{}" }
@@ -342,6 +420,39 @@ func TestSubscriptionsAreConfirmed(t *testing.T) {
 	_, got = callOne(t, h, using, set, `{"update":{"P1":{"expires":"2026-01-09T00:00:00Z"}},"destroy":["P2"]}`)
 	sameJSON(t, "set", got, `{"updated":{"P1":{"expires":"2026-01-02T00:00:00Z"}},"notUpdated":null,"destroyed":["P2"],"notDestroyed":null}`)
 	sameJSON(t, "call to the service", lastCall(t, calendar), `{"update":{"P1":{"expires":"2026-01-09T00:00:00Z"}},"destroy":["P2"]}`)
+}
+
+// TestSubscriptionsAreConfirmedAndRenewed gives what comes along with a code to both products, whose ever the code is.
+func TestSubscriptionsAreConfirmedAndRenewed(t *testing.T) {
+	const (
+		using = `"using":["urn:ietf:params:jmap:core"]`
+		both  = `{"update":{"P1":{"verificationCode":"x","expires":"2026-01-09T00:00:00Z"}}}`
+		rest  = `{"update":{"P1":{"expires":"2026-01-09T00:00:00Z"}}}`
+	)
+	set := typePushSubscription + "/set"
+	refuse := scripted(map[string]string{set: `{"updated":null,"notUpdated":{"P1":{"type":"invalidProperties"}}}`})
+	consent := scripted(map[string]string{set: `{"updated":{"P1":null},"notUpdated":null}`})
+	shorten := scripted(map[string]string{set: `{"updated":{"P1":{"expires":"2026-01-08T00:00:00Z"}},"notUpdated":null}`})
+
+	h, mail, calendar := jointHarness(t, nil, nil)
+	calendar.answer = consent
+	mail.answer = func(body string) (int, string) {
+		if strings.Contains(body, "verificationCode") {
+			return refuse(body)
+		}
+
+		return shorten(body)
+	}
+
+	_, got := callOne(t, h, using, set, both)
+	sameJSON(t, "code of the service", got, `{"updated":{"P1":{"expires":"2026-01-08T00:00:00Z"}},"notUpdated":null}`)
+	sameJSON(t, "call to the service", lastCall(t, calendar), both)
+	sameJSON(t, "last call to the mail store", lastCall(t, mail), rest)
+
+	mail.answer, calendar.answer = consent, shorten
+	_, got = callOne(t, h, using, set, both)
+	sameJSON(t, "code of the mail store", got, `{"updated":{"P1":{"expires":"2026-01-08T00:00:00Z"}},"notUpdated":null}`)
+	sameJSON(t, "call to the service", lastCall(t, calendar), rest)
 }
 
 // TestSubscriptionsNeedOneKey gives no subscription to a service with a push key of its own.

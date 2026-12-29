@@ -199,16 +199,18 @@ its capabilities; without that the call belongs to the primary.
 | Method | Joined response |
 | --- | --- |
 | `/get` | Objects by ID. Of one that several have, objects within it are united, and other properties are the first that is not null. `notFound` has what none has. |
-| `/changes` | The three lists one after the other; `maxChanges` counts for all. A product that is not asked any more keeps its state, and `hasMoreChanges` is true. |
-| `/query` | Every product gives its whole result. The director unites and sorts them and cuts the wanted part out. `canCalculateChanges` is false. A filter that one product does not know holds for none of its objects. |
+| `/changes` | What happened to the joined object: one that another product still has is updated and not destroyed, one that another had before is updated and not created. For that the director asks all products for all changes, and which of them have the objects that came or went. More than `maxChanges`, or a product that gives only a part, is `cannotCalculateChanges`; so is a product that has the account now and did not before. |
+| `/query` | Every product gives its whole result, in several parts if it limits them. The director unites and sorts them and cuts the wanted part out. The state is a digest of the IDs in order. `canCalculateChanges` is false. Each product applies the filter to what it knows itself, and one that it does not know holds for none of its objects. Text is compared by `i;ascii-casemap`, `i;unicode-casemap` or `i;octet`; another `collation` is `unsupportedSort`. |
 | `/queryChanges` | `cannotCalculateChanges` |
 | `/set` | `create` and `update` go to the first product, `destroy` to all. An object is destroyed if one product did so. |
 
 - The state is `nd1.` and the encoded states of all products by name. A state without
   one of each product gives `cannotCalculateChanges`, or `stateMismatch` for `ifInState`.
-- An error of one product is the response. If another one has destroyed something
+  If a product does not know its `oldState`, the joined one is null.
+- An error of one product is the response. If another one has changed something
   before, it is `serverPartialFail`. Only `accountNotFound` counts as a product without
   objects, because a shared account can belong to one product alone.
+- Without a mail store the service that leads answers alone.
 - A result reference that points to no earlier response gives `invalidResultReference`.
 - In a joined event stream each product tells of a shared type. The states in it are
   those of the product and not the joined ones; a client that finds another state
@@ -220,9 +222,10 @@ service gets what the primary has done:
 - `create` with the additional property `id`, the one that the primary gave, and with
   its `expires`. The subscription goes to the service whatever its `types` are, because
   they can change.
-- `update` of what the primary updated. A change with nothing but a
-  `verificationCode` that the primary refused goes to the service, and what the service
-  accepts is updated.
+- `update` of what the primary updated, without a `verificationCode`, which was the
+  primary's. A change with a code that the primary refused goes to the service. If the
+  service accepts it, the subscription is updated, and the primary gets the rest of the
+  change without the code.
 - `destroy` always.
 
 `expires` is the earliest of all products. A service that fails or takes longer than 10

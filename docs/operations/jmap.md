@@ -245,8 +245,10 @@ jmap:
   in `using` gets the objects of all products; any other request sees the primary
   alone, as if there were no service. An object that several products know is one with
   the properties of both, so **all products must give a person the same principal ID**.
-  Changes are possible with the joined states, `queryChanges` is answered with
-  `cannotCalculateChanges`. If one product does not answer, the call fails: a part of
+  Changes are possible with the joined states; more of them than the client takes at
+  once, and `queryChanges`, are answered with `cannotCalculateChanges`. Each product
+  judges a filter by what it knows itself, so a principal of which one product knows the
+  name and another one the account does not match a filter with both. If one product does not answer, the call fails: a part of
   the list would look like a removal of the rest.
 - **Free and busy times** (`Principal/getAvailability`) come from the service that owns
   `urn:ietf:params:jmap:principals:availability`.

@@ -114,6 +114,11 @@ func (s *serviceSet) sharersOf(method string, using []string) []*service {
 		return nil
 	}
 
+	// Without a mail store the service that leads answers alone.
+	if s.leading() != nil {
+		return nil
+	}
+
 	var sharers []*service
 
 	for _, owner := range s.all {
@@ -133,6 +138,7 @@ type jointCall struct {
 	call    invocation
 	args    document
 	sharers []*service
+	refused map[string]bool // subscriptions whose codes the lead does not know
 }
 
 // serveJoint answers one call for all products that have objects of its type.
@@ -146,8 +152,8 @@ func (d *dividedRequest) serveJoint(call runCall, sharers []*service) {
 
 	defer func() { d.changes = left }()
 
-	if call.failure == "" && json.Unmarshal(call.args, &j.args) == nil && j.refersToNothing() {
-		call.failure = errorInvalidResultReference
+	if call.failure == "" && json.Unmarshal(call.args, &j.args) == nil {
+		call.failure = j.wrongReference()
 	}
 
 	if call.failure != "" || j.args == nil {
@@ -163,16 +169,25 @@ func (d *dividedRequest) serveJoint(call runCall, sharers []*service) {
 	}
 }
 
-// refersToNothing reports a result reference that is left. What could be replaced is replaced, and the parts of a joined
-// call know nothing of other calls.
-func (j *jointCall) refersToNothing() bool {
+// wrongReference is the error for a result reference that is left, if there is one. What could be replaced is replaced,
+// and the parts of a joined call know nothing of other calls.
+func (j *jointCall) wrongReference() string {
+	failure := ""
+
 	for name := range j.args {
-		if strings.HasPrefix(name, "#") {
-			return true
+		plain, isReference := strings.CutPrefix(name, "#")
+		if !isReference {
+			continue
 		}
+
+		if _, both := j.args[plain]; both {
+			return errorInvalidArgument // RFC 8620 section 3.7
+		}
+
+		failure = errorInvalidResultReference
 	}
 
-	return false
+	return failure
 }
 
 // answer joins what the products answer.
@@ -452,89 +467,183 @@ func (j *jointCall) get() invocation {
 	return j.reply(out)
 }
 
-// changeList is what changed at the products that were asked so far.
+// fate is what the products say about an object that changed.
+type fate struct {
+	created, has int // how many products created it, and how many have it now
+	ended        bool
+}
+
+// kind is that of the change of the joined object: an object that another product still has is not gone, and one that
+// another product had before is not new.
+func (f *fate) kind() string {
+	switch {
+	case f.created == 0 && !f.ended, f.has > 0 && (f.ended || f.has > f.created):
+		return memberUpdated
+	case f.has > 0:
+		return memberCreated
+	case f.ended:
+		return memberDestroyed
+	default:
+		return "" // it came and went
+	}
+}
+
+// changeList is what changed at the products.
 type changeList struct {
-	since states
-	ids   map[string][]string // by the kind of the change
-	most  *int64              // how many more the client takes
-	more  bool
+	order []string
+	fates map[string]*fate
 }
 
 // add takes the answer of one product.
-func (c *changeList) add(owner *service, part document) {
-	for _, name := range []string{memberCreated, memberUpdated, memberDestroyed} {
-		ids := part.texts(name)
-		c.ids[name] = append(c.ids[name], ids...)
+func (c *changeList) add(part document) {
+	for _, kind := range []string{memberCreated, memberUpdated, memberDestroyed} {
+		for _, id := range part.texts(kind) {
+			f := c.fates[id]
+			if f == nil {
+				f = &fate{}
+				c.fates[id] = f
+				c.order = append(c.order, id)
+			}
 
-		if c.most != nil {
-			*c.most -= int64(len(ids))
+			switch kind {
+			case memberCreated:
+				f.created++
+			case memberDestroyed:
+				f.ended = true
+			}
 		}
 	}
-
-	c.since[productName(owner)] = part.text(memberNewState)
-	c.more = c.more || string(part[memberMoreChanges]) == "true"
 }
 
-// changes joins the changes since a state that names one of each product.
+// changes joins the changes since a state that names one of each product. Because an object may be one of several
+// products, only all changes together tell what happened to it. So what does not fit into one answer is not calculated.
 func (j *jointCall) changes() invocation {
 	since, ok := j.readStates(j.args.text(memberSinceState))
 	if !ok {
 		return j.refusal(errorCannotCalculate)
 	}
 
-	list := &changeList{since: since, ids: map[string][]string{memberCreated: {}, memberUpdated: {}, memberDestroyed: {}}}
-	if raw := j.args[memberMaxChanges]; !isNull(raw) && (json.Unmarshal(raw, &list.most) != nil || *list.most < 1) {
+	var most *int64
+	if raw := j.args[memberMaxChanges]; !isNull(raw) && (json.Unmarshal(raw, &most) != nil || *most < 1) {
 		return j.refusal(errorInvalidArgument)
 	}
 
+	list := &changeList{fates: map[string]*fate{}}
+
 	for _, owner := range j.products() {
-		if failure := j.changesOf(owner, list); failure != nil {
+		if failure := j.changesOf(owner, since, list); failure != nil {
 			return *failure
 		}
 	}
 
+	if failure := j.findOut(list); failure != nil {
+		return *failure
+	}
+
+	ids, count := map[string][]string{memberCreated: {}, memberUpdated: {}, memberDestroyed: {}}, int64(0)
+
+	for _, id := range list.order {
+		if kind := list.fates[id].kind(); kind != "" {
+			ids[kind] = append(ids[kind], id)
+			count++
+		}
+	}
+
+	if most != nil && count > *most {
+		return j.refusal(errorCannotCalculate)
+	}
+
 	out := document{memberAccountID: j.args[memberAccountID], memberOldState: j.args[memberSinceState]}
-	for name, ids := range list.ids {
-		out.put(name, ids)
+	for kind, all := range ids {
+		out.put(kind, all)
 	}
 
 	out.put(memberNewState, since.String())
-	out.put(memberMoreChanges, list.more)
+	out.put(memberMoreChanges, false)
 
 	return j.reply(out)
 }
 
-// changesOf adds the changes of one product.
-func (j *jointCall) changesOf(owner *service, list *changeList) *invocation {
-	state := list.since[productName(owner)]
+// changesOf adds the changes of one product and notes its new state.
+func (j *jointCall) changesOf(owner *service, since states, list *changeList) *invocation {
+	state := since[productName(owner)]
 	if state == "" {
-		return nil // it did not have the account
-	}
-
-	if list.most != nil && *list.most < 1 {
-		list.more = true // the state of this product stays as it is, and the client asks again
-
-		return nil
+		return j.stillAbsent(owner)
 	}
 
 	args := document{memberAccountID: j.args[memberAccountID]}
 	args.put(memberSinceState, state)
-	args.put(memberMaxChanges, list.most)
 
 	part, failure := j.askWith(owner, args)
-	if failure != nil && kindOf(failure) == errorNoAccount {
+
+	switch {
+	case failure != nil && kindOf(failure) == errorNoAccount, failure == nil && string(part[memberMoreChanges]) == "true":
 		return new(j.refusal(errorCannotCalculate))
+	case failure != nil:
+		return failure
 	}
 
-	if failure == nil {
-		list.add(owner, part)
+	list.add(part)
+
+	since[productName(owner)] = part.text(memberNewState)
+
+	return nil
+}
+
+// stillAbsent fails if a product that did not have the account has it now, because all its objects are new then.
+func (j *jointCall) stillAbsent(owner *service) *invocation {
+	args := document{memberAccountID: j.args[memberAccountID]}
+	args.put(memberIDs, []string{})
+
+	switch _, failure := j.reading().askWith(owner, args); {
+	case failure == nil:
+		return new(j.refusal(errorCannotCalculate))
+	case kindOf(failure) == errorNoAccount:
+		return nil
+	default:
+		return failure
+	}
+}
+
+// reading is a call that gets objects of the same type.
+func (j *jointCall) reading() *jointCall {
+	dataType, _, _ := strings.Cut(j.call.name, "/")
+	read := *j
+	read.call.name = dataType + "/" + verbGet
+
+	return &read
+}
+
+// findOut asks which products have the objects that are new or gone at one of them.
+func (j *jointCall) findOut(list *changeList) *invocation {
+	ids := slices.DeleteFunc(slices.Clone(list.order), func(id string) bool { return list.fates[id].created == 0 && !list.fates[id].ended })
+	if len(ids) == 0 {
+		return nil
+	}
+
+	args := document{memberAccountID: j.args[memberAccountID]}
+	args.put(memberIDs, ids)
+	args.put(memberProperties, []string{memberID})
+
+	failure := j.reading().gather(func(*service, bool) document { return args }, func(_ *service, part document) {
+		found := &objects{byID: map[string]document{}}
+		found.add(part[memberList])
+
+		for _, id := range found.order {
+			if f := list.fates[id]; f != nil {
+				f.has++
+			}
+		}
+	})
+	if failure != nil && slices.Contains([]string{errorNoAccount, errorRequestTooLarge}, kindOf(failure)) {
+		return new(j.refusal(errorCannotCalculate))
 	}
 
 	return failure
 }
 
 // set gives the first product the whole call and the others what is to be destroyed, because nobody can tell to whom an ID
-// belongs. Clients cannot create or change objects of these types.
+// belongs.
 func (j *jointCall) set() invocation {
 	expected := states{}
 
@@ -548,6 +657,7 @@ func (j *jointCall) set() invocation {
 	var out document
 
 	before, after := j.newStates(), j.newStates()
+	known := true // whether all products know their old state
 
 	failure := j.gather(func(owner *service, first bool) document {
 		return j.setArguments(expected[productName(owner)], first)
@@ -558,10 +668,11 @@ func (j *jointCall) set() invocation {
 			out.addDestroyed(part)
 		}
 
+		known = known && !isNull(part[memberOldState])
 		before[productName(owner)], after[productName(owner)] = part.text(memberOldState), part.text(memberNewState)
 	})
 
-	if failure != nil && len(out.texts(memberDestroyed)) > 0 {
+	if failure != nil && out.changed() {
 		return methodError(errorServerPartialFail, j.call.id)
 	}
 
@@ -569,10 +680,18 @@ func (j *jointCall) set() invocation {
 		return *failure
 	}
 
-	out.put(memberOldState, before.String())
+	if out[memberOldState] = json.RawMessage("null"); known {
+		out.put(memberOldState, before.String())
+	}
+
 	out.put(memberNewState, after.String())
 
 	return j.reply(out)
+}
+
+// changed reports whether the answer to a set call names a change.
+func (d document) changed() bool {
+	return len(d.texts(memberDestroyed)) > 0 || len(d.member(memberCreated)) > 0 || len(d.member(memberUpdated)) > 0
 }
 
 // setArguments is the part of a set call for one product.
@@ -617,7 +736,9 @@ func (d document) addDestroyed(more document) {
 		}
 	}
 
-	d.put(memberDestroyed, done)
+	if d[memberDestroyed] = json.RawMessage("null"); len(done) > 0 {
+		d.put(memberDestroyed, done)
+	}
 
 	d.putOrNull(memberNotDestroyed, failed)
 }

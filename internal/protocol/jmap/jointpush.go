@@ -19,6 +19,7 @@ package jmap
 import (
 	"bytes"
 	"log/slog"
+	"maps"
 )
 
 // A push subscription exists at the lead and, with the same ID, at each service that shares the type, whatever types the
@@ -74,6 +75,8 @@ func (j *jointCall) follow(owner *service, args document) (document, *invocation
 
 // setSubscriptions makes the changes at the lead first and then at the services.
 func (j *jointCall) setSubscriptions() invocation {
+	j.refused = map[string]bool{}
+
 	out, failure := j.askWith(nil, j.args)
 	if failure != nil {
 		return *failure
@@ -88,10 +91,68 @@ func (j *jointCall) setSubscriptions() invocation {
 		part, failure := j.follow(owner, args)
 		if failure == nil {
 			j.adopt(out, part)
+
+			if failure = j.catchUp(out, part); failure != nil {
+				return *failure
+			}
 		}
 	}
 
 	return j.reply(out)
+}
+
+// catchUp changes at the lead what came along with the code of a service, because the lead refused all of it.
+func (j *jointCall) catchUp(out document, part document) *invocation {
+	patches, confirmed, update := j.args.member(memberUpdate), part.member(memberUpdated), document{}
+
+	for id := range confirmed {
+		if rest := withoutCode(patches.member(id)); j.refused[id] && len(rest) > 0 {
+			update.put(id, rest)
+		}
+	}
+
+	if len(update) == 0 {
+		return nil
+	}
+
+	args := document{}
+	args.put(memberUpdate, update)
+
+	late, failure := j.askWith(nil, args)
+	if failure != nil {
+		return new(methodError(errorServerPartialFail, j.call.id))
+	}
+
+	updated, refused := out.member(memberUpdated), out.member(memberNotUpdated)
+
+	for id := range update {
+		if problem := late.member(memberNotUpdated)[id]; problem != nil {
+			refused[id] = problem
+
+			delete(updated, id)
+
+			continue
+		}
+
+		if expires := late.member(memberUpdated).member(id)[memberExpires]; !isNull(expires) {
+			object := updated.member(id)
+			object[memberExpires] = earliest(expires, object[memberExpires])
+			updated.put(id, object)
+		}
+	}
+
+	out.putOrNull(memberUpdated, updated)
+	out.putOrNull(memberNotUpdated, refused)
+
+	return nil
+}
+
+// withoutCode is what a change does besides confirming the subscription.
+func withoutCode(patch document) document {
+	rest := maps.Clone(patch)
+	delete(rest, memberVerification)
+
+	return rest
 }
 
 // subscriptionsAt is what a service has to change after the lead has answered.
@@ -120,7 +181,7 @@ func (j *jointCall) createdAt(created document) document {
 	for name := range created {
 		object, done := wanted.member(name), created.member(name)
 
-		// The lead may have shortened the life.
+		// The lead may have shortened the life. It says nothing if it took what was asked for.
 		if expires := done[memberExpires]; !isNull(expires) {
 			object[memberExpires] = expires
 		}
@@ -132,39 +193,44 @@ func (j *jointCall) createdAt(created document) document {
 	return create
 }
 
-// updatedAt is what the lead has changed as well, and the codes that are not those of the lead.
+// updatedAt is what the lead has changed as well, without its own codes, and the changes with codes that are not its own.
 func (j *jointCall) updatedAt(changed document, refused document) document {
 	patches, update := j.args.member(memberUpdate), document{}
 
 	for id := range patches {
 		patch := patches.member(id)
 		_, taken := changed[id]
+		_, hasCode := patch[memberVerification]
 
-		if taken == onlyConfirms(patch) || !taken && refused.member(id).text(memberType) == memberNotFound {
-			continue
+		switch rest := withoutCode(patch); {
+		case taken && (len(rest) > 0 || !hasCode):
+			update.put(id, rest)
+		case !taken && hasCode && refused.member(id).text(memberType) != memberNotFound:
+			update.put(id, patch)
+			j.refused[id] = true
 		}
-
-		update.put(id, patch)
 	}
 
 	return update
-}
-
-// onlyConfirms reports a change that does nothing but confirm a subscription.
-func onlyConfirms(patch document) bool {
-	_, code := patch[memberVerification]
-
-	return code && len(patch) == 1
 }
 
 // adopt joins what a service did to the answer of the lead.
 func (j *jointCall) adopt(out document, part document) {
 	created, theirs := out.member(memberCreated), part.member(memberCreated)
 	for name := range theirs {
-		if object := created.member(name); !isNull(object[memberExpires]) {
-			object[memberExpires] = earliest(object[memberExpires], theirs.member(name)[memberExpires])
-			created.put(name, object)
+		object, expires := created.member(name), theirs.member(name)[memberExpires]
+		if isNull(expires) {
+			continue
 		}
+
+		// What the client asked for counts if the lead did not name another end.
+		asked := object[memberExpires]
+		if isNull(asked) {
+			asked = j.args.member(memberCreate).member(name)[memberExpires]
+		}
+
+		object[memberExpires] = earliest(asked, expires)
+		created.put(name, object)
 	}
 
 	if len(created) > 0 {
