@@ -35,6 +35,8 @@ type entrance struct {
 	// resources are the resource indicators of which a token needs one, orConfigured those of the listener's binding.
 	resources    []string
 	orConfigured bool
+	// address is the path that stands for the entrance in the metadata.
+	address string
 }
 
 // loginArea is a part of an entrance with a login of its own.
@@ -63,6 +65,7 @@ func newJMAPEntrance(settings config.JMAPListenerConfig) entrance {
 		areas:        []loginArea{{protocol: Protocol, scopes: []string{bearer.RequiredScope}, subject: bearer.RequireSubject}},
 		resources:    slices.Concat(bearer.AcceptedResources, entranceAddress(settings, pathSession)),
 		orConfigured: true,
+		address:      pathSession,
 	}
 
 	for _, name := range slices.Sorted(maps.Keys(settings.Services)) {
@@ -83,6 +86,7 @@ func newDAVEntrances(settings config.JMAPListenerConfig) map[endpoint]entrance {
 			name:      string(target),
 			areas:     []loginArea{{service: string(target), protocol: dav.Protocol, scopes: dav.RequiredScopes, subject: true}},
 			resources: slices.Concat(dav.AcceptedResources, entranceAddress(settings, "/"+string(target)+"/")),
+			address:   "/" + string(target) + "/",
 		}
 	}
 
@@ -162,8 +166,8 @@ func (e entrance) authenticateBasic(ctx context.Context, a *authenticator, reque
 	requestContext := a.requestContext(request, e.areas[0].protocol, methodPlain)
 	requestContext.Username = cred.username
 
-	// An entrance with one protocol names it again, because the authority tells only a caller of this kind over every
-	// transport whether the answer may be kept.
+	// A DAV entrance names its only protocol again, because the authority tells only a caller of this kind over every
+	// transport whether the answer may be kept. JMAP alone does not: an older authority would refuse the request.
 	result, err := a.cfg.Authenticator.Authenticate(ctx, nauthilus.AuthRequest{
 		Context:          requestContext,
 		Credential:       cred.secret,
@@ -309,7 +313,7 @@ func (a *authenticator) challenges(outcome authOutcome, request *http.Request, t
 	}
 
 	if metadata {
-		bearer += `, resource_metadata="` + a.metadataURL(request.URL) + `"`
+		bearer += `, resource_metadata="` + a.metadataURL(a.entrance(target), request.URL) + `"`
 	}
 
 	return append(values, bearer)

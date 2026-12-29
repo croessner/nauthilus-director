@@ -25,6 +25,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/croessner/nauthilus-director/internal/config"
 	"github.com/croessner/nauthilus-director/internal/nauthilus"
@@ -206,16 +207,72 @@ func TestLoginWithoutCalendars(t *testing.T) {
 	}
 }
 
+// TestLeadingServiceTimesOut bounds the whole of an API answer, although the service leads and has begun it.
+func TestLeadingServiceTimesOut(t *testing.T) {
+	const stalled = 2 * time.Second
+
+	calendar := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		_, _ = io.WriteString(writer, `{"methodResponses":`)
+		_ = http.NewResponseController(writer).Flush()
+
+		select {
+		case <-request.Context().Done():
+		case <-time.After(stalled):
+		}
+	})
+	h := startHarness(t, harnessOptions{primary: &product{}, calendar: calendar, settings: func(settings *config.JMAPListenerConfig) {
+		settings.Timeouts.BackendResponseHeader = config.NewDuration(100 * time.Millisecond)
+	}})
+	h.authority.accepted = []string{"groupware"}
+	client, _ := h.client()
+	begin := time.Now()
+
+	response, err := client.Do(newRequest(t, http.MethodPost, h.url("/jmap/api"), strings.NewReader(`{"using":["urn:ietf:params:jmap:core"],"methodCalls":[["Calendar/get",{},"0"]]}`), true))
+	if err == nil {
+		_, err = io.ReadAll(response.Body)
+		_ = response.Body.Close()
+	}
+
+	if err == nil || time.Since(begin) >= stalled {
+		t.Fatalf("answer ended after %s with %v", time.Since(begin), err)
+	}
+}
+
+// TestCapabilitiesOfOneLoginDoNotBindOthers asks the service although an earlier session of it lacked the capability.
+func TestCapabilitiesOfOneLoginDoNotBindOthers(t *testing.T) {
+	h, _, calendar := calendarHarness(t, nil)
+	calendar.session = `{"capabilities":{"urn:ietf:params:jmap:core":{}},"accounts":{},"state":"c0"}`
+
+	readSessionFor(t, h, true)
+
+	status, answer := callAPI(t, h, `{"using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:calendars"],"methodCalls":[["Calendar/get",{},"0"]]}`)
+	if status != http.StatusOK {
+		t.Fatalf("answer = %d %v", status, answer)
+	}
+}
+
+// TestDestinationStaysInTheTree refuses to copy or move out of a DAV entrance.
+func TestDestinationStaysInTheTree(t *testing.T) {
+	for destination, want := range map[string]bool{
+		"/caldav/a/": true, "https://mail.example.test/caldav/a%20b/c.ics": true, "/carddav/a/": false, "/caldav/../jmap/api": false,
+		"/caldav/%2e%2e/x": false, "/caldav//x": false, "caldav/a": false, "": false, "%zz": false,
+	} {
+		if got := insideTree([]string{destination}, endpointCalDAV); got != want {
+			t.Errorf("%q: %v, want %v", destination, got, want)
+		}
+	}
+}
+
 // TestDownloadsFollowThePrefix sends a file to the product that made its ID.
 func TestDownloadsFollowThePrefix(t *testing.T) {
 	h, mail, calendar := calendarHarness(t, nil)
 	client, _ := h.client()
 
-	for _, path := range []string{"/jmap/download/A/cal-1/x", "/jmap/download/A/%63al-1/x", "/jmap/download/A/m1/cal-1"} {
+	for _, path := range []string{"/jmap/download/A/cal-1/x", "/jmap/download/A/%63al-1/x", "/jmap/downlo%61d/A/cal-1/x", "/jmap/download/A/m1/cal-1"} {
 		do(t, client, newRequest(t, http.MethodGet, h.url(path), nil, true))
 	}
 
-	if mail.requests() != 1 || calendar.requests() != 2 {
+	if mail.requests() != 1 || calendar.requests() != 3 {
 		t.Fatalf("mail store got %d downloads, calendars %d", mail.requests(), calendar.requests())
 	}
 }
@@ -257,6 +314,8 @@ func TestDAVEntrance(t *testing.T) {
 
 	calendar := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		seen = request
+
+		writer.Header().Set("Set-Cookie", "c=d")
 		writer.WriteHeader(http.StatusMultiStatus)
 		_, _ = io.WriteString(writer, "<multistatus/>")
 	})
@@ -270,9 +329,9 @@ func TestDAVEntrance(t *testing.T) {
 		request.Header.Set("If-Match", `"1"`)
 		request.Header.Set("Cookie", "a=b")
 
-		status, _, body := do(t, client, request)
-		if status != http.StatusMultiStatus || body != "<multistatus/>" {
-			t.Fatalf("basic %v: answer = %d %s", basic, status, body)
+		status, header, body := do(t, client, request)
+		if status != http.StatusMultiStatus || body != "<multistatus/>" || header.Get("Set-Cookie") != "" {
+			t.Fatalf("basic %v: answer = %d %v %s", basic, status, header, body)
 		}
 
 		if seen.Method != "PROPFIND" || seen.URL.EscapedPath() != "/caldav/a%20b/" || seen.Header.Get("If-Match") == "" || seen.Header.Get("Cookie") != "" {
@@ -327,7 +386,9 @@ func TestMetadata(t *testing.T) {
 	for path, want := range map[string]string{
 		"":                  `{"resource":"https://mail.example.test/","authorization_servers":["` + server + `"],"scopes_supported":["mail","calendars"],"bearer_methods_supported":["header"]}`,
 		"/.well-known/jmap": `{"resource":"https://mail.example.test/.well-known/jmap","authorization_servers":["` + server + `"],"scopes_supported":["mail","calendars"],"bearer_methods_supported":["header"]}`,
-		"/caldav/a%20b/":    `{"resource":"https://mail.example.test/caldav/a%20b/","authorization_servers":["` + server + `"],"scopes_supported":["calendars"],"bearer_methods_supported":["header"]}`,
+		"/caldav/":          `{"resource":"https://mail.example.test/caldav/","authorization_servers":["` + server + `"],"scopes_supported":["calendars"],"bearer_methods_supported":["header"]}`,
+		"/caldav/a/":        "",
+		"/jmap/api":         "",
 		"/carddav/":         "",
 		"/other":            "",
 	} {
@@ -352,7 +413,7 @@ func TestMetadata(t *testing.T) {
 
 	_, header, _ := do(t, client, request)
 
-	const challenge = `Bearer realm="jmap", scope="calendars", resource_metadata="https://mail.example.test/.well-known/oauth-protected-resource/caldav/x/"`
+	const challenge = `Bearer realm="jmap", scope="calendars", resource_metadata="https://mail.example.test/.well-known/oauth-protected-resource/caldav/"`
 	if got := header.Values("WWW-Authenticate"); len(got) != 2 || got[1] != challenge {
 		t.Fatalf("challenges = %q", got)
 	}

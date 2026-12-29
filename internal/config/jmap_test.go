@@ -295,6 +295,16 @@ func TestJMAPEntrancesValidate(t *testing.T) {
 		t.Fatalf("dav = %+v", dav)
 	}
 
+	for _, health := range []string{"/.well-known/health", "/carddav/healthz"} {
+		if err := NewLoader().Validate(entrances(func(j *JMAPListenerConfig, _ *JMAPServiceConfig) { j.HealthPath = health })); err != nil {
+			t.Fatalf("health path %s: %v", health, err)
+		}
+	}
+
+	if services := cfg.Director.ServiceBackends(); len(services) != 2 {
+		t.Fatalf("service backends = %v", services)
+	}
+
 	const path = "director.listeners.jmap.jmap."
 
 	for want, mutate := range map[string]func(*JMAPListenerConfig, *JMAPServiceConfig){
@@ -311,6 +321,7 @@ func TestJMAPEntrancesValidate(t *testing.T) {
 		path + "auth.bearer.accepted_resources must contain":            func(j *JMAPListenerConfig, _ *JMAPServiceConfig) { j.Auth.Bearer.AcceptedResources = []string{""} },
 		path + "auth.bearer.metadata.enabled requires public_base_url":  func(j *JMAPListenerConfig, _ *JMAPServiceConfig) { j.PublicBaseURL = "" },
 		path + "auth.bearer.metadata.authorization_servers is required": func(j *JMAPListenerConfig, _ *JMAPServiceConfig) { j.Auth.Bearer.Metadata.AuthorizationServers = nil },
+		path + "auth.bearer.required_scope must not contain":           func(j *JMAPListenerConfig, _ *JMAPServiceConfig) { j.Auth.Bearer.RequiredScope = `a"b` },
 		path + "health_path must not overlap":                           func(j *JMAPListenerConfig, _ *JMAPServiceConfig) { j.HealthPath = "/caldav/healthz" },
 	} {
 		expectValidationError(t, entrances(mutate), want)

@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -75,6 +76,13 @@ func (h *Handler) serveRequest(writer http.ResponseWriter, request *http.Request
 	defer call.release()
 
 	if owner := h.dav[target]; owner != nil {
+		if !insideTree(request.Header.Values("Destination"), target) {
+			record.setReason(reasonUnsupported)
+			h.writeProblem(responseWriter, http.StatusForbidden, "destination outside of the tree")
+
+			return
+		}
+
 		h.passTo(call, owner)
 
 		return
@@ -98,6 +106,19 @@ func (h *Handler) serveRequest(writer http.ResponseWriter, request *http.Request
 	defer h.closeLease(lease)
 
 	h.forward(responseWriter, request, record, target, lease)
+}
+
+// insideTree reports whether the destinations of a copy or move lie in the DAV tree of its entrance. The product decides
+// about the name of the server.
+func insideTree(destinations []string, target endpoint) bool {
+	for _, destination := range destinations {
+		parsed, err := url.Parse(destination)
+		if err != nil || !canonicalPath(parsed.Path) || !strings.HasPrefix(parsed.Path, pathTrailingSlash+string(target)+pathTrailingSlash) {
+			return false
+		}
+	}
+
+	return true
 }
 
 // admit applies the path allowlist, method allowlist, local health answer and body bounds.

@@ -199,8 +199,9 @@ jmap:
 
 - **Passwords** are checked once, with the protocols of the services in
   `further_protocols` (Nauthilus 4.4.0). The answer names those the password is good
-  for. An older Nauthilus names none and checks `jmap` alone; then all services are
-  open to the login, and each checks the password itself.
+  for. An older Nauthilus refuses such a request over HTTP. Over gRPC it checks `jmap`
+  alone and names none; then all services are open to the login, and each checks the
+  password itself.
 - **Tokens** are introspected once. The mail store needs `required_scope`, a service
   one of its `required_scopes`. For each area whose scope the token has, the director
   looks the account up with the protocol of the area. The lookup must find the same
@@ -211,7 +212,9 @@ jmap:
   names such a capability is refused with `unknownCapability`. Without the mail login
   nothing goes to the mail store and no placement is opened: the service with a
   `blob_prefix`, else the first by name, answers the session, the core methods,
-  uploads and the event stream instead. A person whom the search for `jmap` does not
+  uploads and the event stream instead. Such a stream is no mail session: it has no
+  lease, does not appear in `sessions list`, and ends with the listener or when the user
+  is disconnected on this instance. A person whom the search for `jmap` does not
   find has no mailbox. A search that fails for the moment is no absence: the request
   is answered 503.
 - **Files.** Downloads whose blob ID begins with the `blob_prefix` of a service go to
@@ -244,17 +247,18 @@ jmap:
 - Every other request needs a login, `OPTIONS` included. Passwords and lookups use the
   `protocol` of the entrance. A token must name one of its `accepted_resources`; the
   binding of the listener does not count here.
-- The methods of WebDAV, CalDAV and CardDAV pass without locks. Bodies are limited to
-  `limits.max_request_body_bytes`. No placement is opened, cookies are removed.
+- The methods of WebDAV, CalDAV and CardDAV pass without locks. The `Destination` of
+  `COPY` and `MOVE` must lie in the same tree, else the answer is 403. Bodies are limited to
+  `limits.max_request_body_bytes`. No placement is opened, cookies are removed in both directions.
 - The pool is one of protocol `jmap` whose backends share a `shard_tag`, as for
   services, and may be the pool of a service.
 
 ## Finding The Login Server
 
 With `auth.bearer.metadata.enabled` (default off) the listener publishes the metadata
-of RFC 9728 for every address below its entrances at
+of RFC 9728 for every accepted resource below `public_base_url` at
 `/.well-known/oauth-protected-resource/<path>`, without a login, and names it in every
-`Bearer` challenge:
+`Bearer` challenge. A challenge at a deeper address names the metadata of the entrance:
 
 ```yaml
 jmap:
@@ -271,7 +275,7 @@ that follows the RFC asks for a token for the address it started with. Therefore
 the addresses `<public_base_url>/.well-known/jmap`, `/caldav/` and `/carddav/` are then
 accepted without being listed, each at its own entrance only; register them at the login
 server. `/.well-known/oauth-protected-resource` itself describes the whole server
-if JMAP accepts tokens for `public_base_url`. The products behind the director compare
+if tokens for `public_base_url` are accepted, with the scopes of the entrances that do so. The products behind the director compare
 the resource themselves: a token for `/.well-known/jmap` opens only those that accept
 this resource too.
 
@@ -338,7 +342,8 @@ created at process start, of the scheme, the credential, the client address and 
 so neither the credential nor a reusable digest of it is kept, a restart
 invalidates the cache and every new client address reaches Nauthilus again.
 Rejected and failed credentials are never cached, nor are successful ones that the
-authority marks with `no_store`, such as app passwords. The cache only saves the
+authority marks with `no_store`, such as app passwords. Over HTTP Nauthilus gives this
+mark only if a service or DAV entrance has a protocol of its own, over gRPC always. The cache only saves the
 routing decision: the backend still verifies the credential of every request,
 so a revoked password or token stops working at the backend immediately.
 

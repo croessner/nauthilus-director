@@ -148,6 +148,10 @@ func (h *Handler) modifyResponse(response *http.Response) error {
 
 	target.record.backendStatus = response.StatusCode
 
+	if _, dav := h.dav[target.record.endpoint]; dav {
+		response.Header.Del("Set-Cookie")
+	}
+
 	if target.service == nil && target.record.endpoint == endpointSession && response.StatusCode == http.StatusOK {
 		h.inspectSessionResource(response)
 	}

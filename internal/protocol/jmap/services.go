@@ -95,6 +95,11 @@ func (s *service) learn(session document) {
 		facts.known, facts.capabilities = true, session.member(memberCapabilities)
 		core := facts.capabilities.member(capabilityCore)
 
+		// With a login of its own, the scopes of a token decide what the service offers. That says nothing about others.
+		if s.protocol != "" {
+			facts.capabilities = nil
+		}
+
 		_ = json.Unmarshal(core[memberMaxCalls], &facts.maxCalls)
 		_ = json.Unmarshal(core[memberMaxSize], &facts.maxSize)
 	}
@@ -217,7 +222,10 @@ func (s *serviceSet) ownerOfMethod(method string) *service {
 
 // ownerOfBlob returns the service that a download path belongs to, or nil for the lead.
 func (s *serviceSet) ownerOfBlob(escapedPath string) *service {
-	parts := strings.SplitN(strings.TrimPrefix(escapedPath, pathDownloadPrefix), "/", 3)
+	// Encoding the prefix changes nothing for a product, so it must not for the director.
+	file := strings.SplitAfterN(escapedPath, "/", 4)
+
+	parts := strings.SplitN(file[len(file)-1], "/", 3)
 	if len(parts) < 2 {
 		return nil
 	}
@@ -309,8 +317,16 @@ func (c *clientCall) subRequest(ctx context.Context) *http.Request {
 	return request
 }
 
-// passTo sends the client's request to a service as it is.
+// passTo sends the client's request to a service as it is. An API request must end within the timeout of the service as
+// if it were divided; files and DAV answers may take longer.
 func (h *Handler) passTo(call *clientCall, owner *service) {
+	if call.record.endpoint == endpointAPI {
+		ctx, cancel := context.WithTimeout(call.request.Context(), owner.timeout)
+		defer cancel()
+
+		call.request = call.request.WithContext(ctx)
+	}
+
 	h.sendToService(call, owner, call.request, call.record, call.writer)
 }
 

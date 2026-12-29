@@ -317,7 +317,7 @@ func validateJMAPListener(path string, listener ListenerConfig, authority Author
 	}
 
 	validateJMAPPublicBaseURL(path+".public_base_url", jmap.PublicBaseURL, problems)
-	validateJMAPHealthPath(path+".health_path", jmap.HealthPath, problems)
+	validateJMAPHealthPath(path+".health_path", jmap, problems)
 	validateJMAPAuth(path+".auth", jmap.Auth, authority, authorityKnown, problems)
 	validateJMAPMetadata(path+".auth.bearer.metadata", jmap, problems)
 	validateJMAPRouting(path+".routing", jmap.Routing, problems)
@@ -344,7 +344,8 @@ func validateJMAPPublicBaseURL(path string, value string, problems *[]string) {
 }
 
 // validateJMAPHealthPath keeps the optional local health path outside the proxied JMAP surface.
-func validateJMAPHealthPath(path string, value string, problems *[]string) {
+func validateJMAPHealthPath(path string, jmap *JMAPListenerConfig, problems *[]string) {
+	value := jmap.HealthPath
 	if value == "" {
 		return
 	}
@@ -355,7 +356,19 @@ func validateJMAPHealthPath(path string, value string, problems *[]string) {
 		return
 	}
 
-	for _, prefix := range []string{wellKnownPathPrefix, jmapPathPrefix, caldavPathPrefix, carddavPathPrefix} {
+	taken := []string{jmapPathPrefix, wellKnownPathPrefix + "jmap/"}
+
+	for prefix, dav := range map[string]JMAPDAVEntranceConfig{caldavPathPrefix: jmap.DAV.CalDAV, carddavPathPrefix: jmap.DAV.CardDAV} {
+		if dav.Open() {
+			taken = append(taken, prefix, strings.TrimSuffix(wellKnownPathPrefix, "/")+prefix)
+		}
+	}
+
+	if jmap.Auth.Bearer.Metadata.Enabled {
+		taken = append(taken, wellKnownPathPrefix+"oauth-protected-resource/")
+	}
+
+	for _, prefix := range taken {
 		if strings.HasPrefix(value+"/", prefix) {
 			addProblem(problems, path+" must not overlap the proxied JMAP, CalDAV and CardDAV paths")
 
@@ -399,6 +412,8 @@ func validateJMAPBearer(path string, bearer JMAPBearerAuthConfig, authority Auth
 
 	if strings.TrimSpace(bearer.RequiredScope) == "" {
 		addProblem(problems, path+".required_scope is required")
+	} else if strings.ContainsAny(bearer.RequiredScope, "\"\\\r\n") {
+		addProblem(problems, path+".required_scope must not contain quotes, backslashes or line breaks")
 	}
 
 	tokenBinding := normalizedTokenBinding(bearer.TokenBinding)

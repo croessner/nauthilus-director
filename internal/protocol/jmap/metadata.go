@@ -39,19 +39,49 @@ type resourceMetadata struct {
 	BearerMethods        []string `json:"bearer_methods_supported"`
 }
 
-// metadataURL is where the metadata for an address is. The name of the server comes from the configuration.
-func (a *authenticator) metadataURL(address *url.URL) string {
-	path := strings.NewReplacer(`"`, "%22", `\`, "%5C").Replace(address.EscapedPath())
+// metadataURL is where the metadata for a request is: for its own address if tokens for that are accepted, else for the
+// address of the entrance. The name of the server comes from the configuration.
+func (a *authenticator) metadataURL(asked entrance, address *url.URL) string {
+	origin, path := publicOrigin(a.cfg.Settings.PublicBaseURL), address.EscapedPath()
+	if a.accepted(asked, origin+path) == "" {
+		path = asked.address
+	}
 
-	return publicOrigin(a.cfg.Settings.PublicBaseURL) + pathMetadata + path
+	return origin + pathMetadata + strings.NewReplacer(`"`, "%22", `\`, "%5C").Replace(path)
 }
 
-// describe answers with the metadata of the resource whose path follows the well-known part. It is the same for all
-// below an entrance, but names the address asked for, as RFC 9728 section 3.3 demands.
-func (h *Handler) describe(writer *statusWriter, request *http.Request, record *requestRecord) {
-	path := strings.TrimPrefix(request.URL.EscapedPath(), pathMetadata)
+// accepted returns the resource of an entrance that an address names, or nothing. A slash at the end makes a difference
+// except after the name of the server.
+func (a *authenticator) accepted(asked entrance, address string) string {
+	resources := asked.resources
+	if asked.orConfigured {
+		resources = append([]string{a.cfg.Settings.Auth.Bearer.RequiredResource}, resources...)
+	}
 
-	resource, scopes := h.describedResource(path, strings.TrimPrefix(request.URL.Path, pathMetadata))
+	origin := publicOrigin(a.cfg.Settings.PublicBaseURL)
+
+	for _, resource := range resources {
+		if resource != "" && (resource == address || strings.TrimSuffix(resource, "/") == origin && strings.TrimSuffix(address, "/") == origin) {
+			return resource
+		}
+	}
+
+	return ""
+}
+
+// describe answers with the metadata of the resource whose path follows the well-known part. Only resources whose tokens
+// are accepted have some.
+func (h *Handler) describe(writer *statusWriter, request *http.Request, record *requestRecord) {
+	var (
+		resource string
+		scopes   []string
+	)
+
+	// An encoded prefix names nothing.
+	if path, literal := strings.CutPrefix(request.URL.EscapedPath(), pathMetadata); literal {
+		resource, scopes = h.auth.describedResource(path)
+	}
+
 	if resource == "" {
 		record.setReason(reasonNotFound)
 		h.writeProblem(writer, http.StatusNotFound, "not found")
@@ -83,44 +113,31 @@ func (h *Handler) describe(writer *statusWriter, request *http.Request, record *
 	}
 }
 
-// describedResource returns the resource at a path and its scopes, or nothing if there is none.
-func (h *Handler) describedResource(escaped string, path string) (string, []string) {
-	settings := h.config.Settings
-	origin := publicOrigin(settings.PublicBaseURL)
+// describedResource returns the resource at a path with the scopes of all entrances that accept it, or nothing.
+func (a *authenticator) describedResource(path string) (string, []string) {
+	address := publicOrigin(a.cfg.Settings.PublicBaseURL) + path
 
-	if path == "" || path == pathTrailingSlash {
-		return h.commonResource(origin)
-	}
+	var (
+		resource string
+		scopes   []string
+	)
 
-	switch target := h.classify(path); target {
-	case endpointSession, endpointAPI, endpointUpload, endpointDownload, endpointEventSource, endpointCalDAV, endpointCardDAV:
-		return origin + escaped, h.auth.entrance(target).scopes()
-	default:
-		return "", nil
-	}
-}
-
-// commonResource describes the whole server if JMAP accepts tokens for it.
-func (h *Handler) commonResource(origin string) (string, []string) {
-	bearer := h.config.Settings.Auth.Bearer
-
-	for _, resource := range append([]string{bearer.RequiredResource}, bearer.AcceptedResources...) {
-		if strings.TrimSuffix(resource, "/") != origin {
+	for _, asked := range []entrance{a.jmap, a.dav[endpointCalDAV], a.dav[endpointCardDAV]} {
+		accepted := a.accepted(asked, address)
+		if accepted == "" {
 			continue
 		}
 
-		scopes := h.auth.jmap.scopes()
-
-		for _, target := range []endpoint{endpointCalDAV, endpointCardDAV} {
-			for _, scope := range h.auth.dav[target].scopes() {
-				if !slices.Contains(scopes, scope) {
-					scopes = append(scopes, scope)
-				}
-			}
+		if resource == "" {
+			resource = accepted
 		}
 
-		return resource, scopes
+		for _, scope := range asked.scopes() {
+			if !slices.Contains(scopes, scope) {
+				scopes = append(scopes, scope)
+			}
+		}
 	}
 
-	return "", nil
+	return resource, scopes
 }

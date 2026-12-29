@@ -1469,10 +1469,15 @@ func routeLookupResolver(cfg config.Config, registry backend.Registry) (routing.
 // routeLookupShardTags returns deterministic shard tags from the effective backend view.
 func routeLookupShardTags(cfg config.Config, registry backend.Registry) []string {
 	shards := make(map[string]struct{})
+	services := cfg.Director.ServiceBackends()
 
 	if registry != nil {
 		if backends, err := registry.AllBackends(context.Background()); err == nil {
 			for _, entry := range backends {
+				if _, service := services[entry.Identifier]; service {
+					continue
+				}
+
 				if shard := strings.TrimSpace(entry.ShardTag); shard != "" {
 					shards[shard] = struct{}{}
 				}

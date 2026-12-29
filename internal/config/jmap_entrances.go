@@ -233,3 +233,44 @@ func validateAcceptedResources(path string, resources []string, problems *[]stri
 		addProblem(problems, path+".accepted_resources must contain single printable values")
 	}
 }
+
+// ServiceBackends names the backends that only serve pools of JMAP services and DAV entrances. They hold no mailboxes, so
+// no account may be placed on their shard.
+func (d DirectorConfig) ServiceBackends() map[string]struct{} {
+	listeners, services := map[string]bool{}, map[string]bool{}
+
+	for _, listener := range d.Listeners {
+		listeners[listener.BackendPool] = true
+
+		if listener.JMAP == nil {
+			continue
+		}
+
+		services[listener.JMAP.DAV.CalDAV.BackendPool] = true
+		services[listener.JMAP.DAV.CardDAV.BackendPool] = true
+
+		for _, service := range listener.JMAP.Services {
+			services[service.BackendPool] = true
+		}
+	}
+
+	only := map[string]struct{}{}
+
+	for name, pool := range d.BackendPools {
+		if services[name] && !listeners[name] {
+			for _, member := range pool.Backends {
+				only[member] = struct{}{}
+			}
+		}
+	}
+
+	for name, pool := range d.BackendPools {
+		if listeners[name] || !services[name] {
+			for _, member := range pool.Backends {
+				delete(only, member)
+			}
+		}
+	}
+
+	return only
+}

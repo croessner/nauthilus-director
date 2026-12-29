@@ -1148,13 +1148,18 @@ func routingResolver(cfg config.Config, registry backend.Registry) (routing.Rout
 	return routing.NewChainResolver(authResolver, hashResolver)
 }
 
-// shardTags returns deterministic IMAP shard names from the backend registry.
+// shardTags returns the deterministic names of the shards that hold mailboxes from the backend registry.
 func shardTags(cfg config.Config, registry backend.Registry) []string {
 	shards := make(map[string]struct{})
+	services := cfg.Director.ServiceBackends()
 
 	if registry != nil {
 		if backends, err := registry.AllBackends(context.Background()); err == nil {
 			for _, entry := range backends {
+				if _, service := services[entry.Identifier]; service {
+					continue
+				}
+
 				if shard := strings.TrimSpace(entry.ShardTag); shard != "" {
 					shards[shard] = struct{}{}
 				}
