@@ -47,6 +47,11 @@ const (
 	paramCloseAfter = "closeafter"
 	paramPing       = "ping"
 	allTypes        = "*"
+
+	// typeCalendarAlert has no objects and no state. It only stands for the events of its name.
+	typeCalendarEvent  = "CalendarEvent"
+	typeCalendarAlert  = "CalendarAlert"
+	eventCalendarAlert = "calendarAlert"
 )
 
 // eventWants are the data types a client listens for.
@@ -342,7 +347,7 @@ func (j *joinedStream) render(owner *service, e event) string {
 		return "event: " + eventState + "\nid: " + encodeEventID(j.ids) + "\ndata: " + data + "\n\n"
 	case e.data == "" && e.hasID:
 		return "id: " + encodeEventID(j.ids) + "\n\n"
-	case owner != nil:
+	case owner != nil && !j.alerts(owner, e):
 		return "" // pings come from the primary
 	case e.data != "":
 		return "event: " + e.name + "\ndata: " + strings.ReplaceAll(e.data, "\n", "\ndata: ") + "\n\n"
@@ -351,6 +356,11 @@ func (j *joinedStream) render(owner *service, e event) string {
 	default:
 		return ""
 	}
+}
+
+// alerts reports the alert of a calendar event that the client wants to hear of.
+func (j *joinedStream) alerts(owner *service, e event) bool {
+	return e.name == eventCalendarAlert && j.call.products.byDataType[typeCalendarAlert] == owner && j.wants.includes(typeCalendarAlert)
 }
 
 // owned reduces a StateChange object to the wanted types of one product.

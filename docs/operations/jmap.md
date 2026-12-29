@@ -143,6 +143,8 @@ jmap:
   from the one that every API response names, so a client that compares them reads
   the session again; another client finds the capability when it next connects.
 - **Event streams** with owned types are joined from the streams of the products.
+  Alerts (`calendarAlert`) come from the service that owns `CalendarEvent`, for clients
+  that ask for the type `CalendarAlert` or for all types.
   Web push covers the types of the primary, and those of services that share
   `PushSubscription`, see [below](#types-that-several-products-have).
 - **Failures.** If one product fails, the calls for the others still count. Its own

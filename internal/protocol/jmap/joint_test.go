@@ -549,3 +549,37 @@ func TestJointEvents(t *testing.T) {
 	data, _ = nextEvent(t, reader)
 	sameJSON(t, "event of the service", data, `{"@type":"StateChange","changed":{"A":{"ShareNotification":"c"}}}`)
 }
+
+// TestAlertEvents verifies that the alerts of calendar events reach the clients that ask for them.
+func TestAlertEvents(t *testing.T) {
+	const alert = "event: calendarAlert\ndata: {\"@type\":\"CalendarAlert\",\"alertId\":\"1\"}\n\n"
+
+	for types, want := range map[string]bool{"CalendarAlert": true, "*": true, "CalendarEvent": false} {
+		h, _, calendar := jointHarness(t, nil, nil)
+		_, reader := openJoinedStream(t, h, "types="+types+"&closeafter=state&ping=0", "")
+
+		calendar.events <- alert
+		calendar.events <- change("c1", `"CalendarEvent":"c"`)
+
+		data, _ := nextEvent(t, reader)
+		if got := strings.Contains(data, "CalendarAlert"); got != want {
+			t.Fatalf("types %s: %s", types, data)
+		}
+
+		if types == "*" { // the alert does not end the stream, the state does
+			if data, _ = nextEvent(t, reader); !strings.Contains(data, "StateChange") {
+				t.Fatalf("after the alert: %s", data)
+			}
+		}
+	}
+
+	// Another product does not announce alerts.
+	h, _, calendar := jointHarness(t, nil, nil)
+	_, reader := openJoinedStream(t, h, "types=*&closeafter=no&ping=0", "")
+	calendar.events <- "event: other\ndata: {}\n\n"
+	calendar.events <- change("c1", `"CalendarEvent":"c"`)
+
+	if data, _ := nextEvent(t, reader); !strings.Contains(data, "StateChange") {
+		t.Fatalf("an unknown event of a service passed: %s", data)
+	}
+}
