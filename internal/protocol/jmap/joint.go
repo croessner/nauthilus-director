@@ -36,6 +36,8 @@ const (
 	capabilityOwner        = "urn:ietf:params:jmap:principals:owner"
 	capabilityAvailability = "urn:ietf:params:jmap:principals:availability"
 	capabilityVAPID        = "urn:ietf:params:jmap:webpush-vapid"
+	// capabilityJoined is an extension: with it, a new push subscription may name its ID, which JMAP leaves to the server.
+	capabilityJoined = "https://nauthilus.org/ns/jmap/joined-subscriptions"
 
 	verbGet          = "get"
 	verbSet          = "set"

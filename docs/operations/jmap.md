@@ -257,7 +257,10 @@ jmap:
 - **Free and busy times** (`Principal/getAvailability`) come from the service that owns
   `urn:ietf:params:jmap:principals:availability`.
 - **Push subscriptions** are created at the primary first and then at the service, which
-  must accept the property `id` in `PushSubscription/set` and use it as the ID. Each
+  must offer the capability `https://nauthilus.org/ns/jmap/joined-subscriptions`. JMAP
+  leaves the ID to the server, so the director names this extension in `using` when it
+  calls `PushSubscription/set` there. With it the service accepts the property `id` of a
+  new subscription and uses it as the ID; without it the service refuses the property. Each
   product sends its own verification code for this ID, and the client confirms each, in
   the order in which they come. A client that ignores a second code gets the news of one
   product only. If the service does not take a subscription, mail is still announced and
@@ -628,7 +631,8 @@ TLS, with director-owned backend credentials or with `deep_check`.
   executed no method, honors `createdIds`, accepts the same credentials as the
   others and keeps idle connections for longer than 30 seconds.
 - A service with `shared_types` uses the principal IDs of the primary, and for
-  `PushSubscription` its push key and the `id` that a creation names.
+  `PushSubscription` its push key and offers the extension
+  `https://nauthilus.org/ns/jmap/joined-subscriptions`.
 - Optionally refuse accounts that belong to another shard, as defence in depth
   behind the director's own fail-closed routing.
 

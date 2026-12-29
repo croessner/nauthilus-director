@@ -397,6 +397,10 @@ func TestSubscriptionsFollowTheMailStore(t *testing.T) {
 	sameJSON(t, "created", got["created"], `{"k":{"id":"P1","expires":"2026-01-07T00:00:00Z"}}`)
 	sameJSON(t, "call to the service", lastCall(t, calendar), `{"create":{"k":{"id":"P1","url":"https://push.example.test/1","types":null,"expires":"2026-01-08T00:00:00Z"}}}`)
 
+	if !strings.Contains(calendar.received()[0], capabilityJoined) || strings.Contains(mail.received()[0], capabilityJoined) {
+		t.Errorf("only the service gets an ID that it did not choose: %s %s", mail.received()[0], calendar.received()[0])
+	}
+
 	// The mail store knows them all, so nobody else is asked.
 	before := len(calendar.received())
 	if _, got = callOne(t, h, using, typePushSubscription+"/get", `{"ids":null}`); len(calendar.received()) != before {

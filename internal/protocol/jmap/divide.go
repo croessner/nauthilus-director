@@ -443,6 +443,16 @@ func refused(status int) bool {
 	return status >= http.StatusBadRequest && status < http.StatusInternalServerError || status == http.StatusServiceUnavailable
 }
 
+// usingAt returns the capabilities that one product gets for calls.
+func (d *dividedRequest) usingAt(owner *service, calls []invocation) []string {
+	using := d.call.products.using(d.envelope.using, owner)
+	if owner != nil && len(calls) > 0 && calls[0].name == typePushSubscription+"/"+verbSet {
+		using = append(using, capabilityJoined)
+	}
+
+	return using
+}
+
 // exchange sends calls to one product and returns its answer, parsed if it is a JMAP response. The
 // product's timeout bounds the whole of it, the body of the answer included.
 func (d *dividedRequest) exchange(owner *service, calls []invocation, created map[string]string, limit int) (got *capture, parsed *answer, record *requestRecord) {
@@ -452,7 +462,7 @@ func (d *dividedRequest) exchange(owner *service, calls []invocation, created ma
 		created = map[string]string{}
 	}
 
-	body, err := d.envelope.request(d.call.products.using(d.envelope.using, owner), calls, created)
+	body, err := d.envelope.request(d.usingAt(owner, calls), calls, created)
 	if err != nil {
 		record.notSent = true
 
