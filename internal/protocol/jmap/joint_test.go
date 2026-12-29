@@ -573,9 +573,18 @@ func TestAlertEvents(t *testing.T) {
 		}
 	}
 
+	// The place in the stream that comes with an alert is not lost.
+	numbered, _, calendar := jointHarness(t, nil, nil)
+	_, reader := openJoinedStream(t, numbered, "types=*&closeafter=no&ping=0", "")
+	calendar.events <- strings.Replace(alert, "\n", "\nid: c7\n", 1)
+
+	if _, id := nextEvent(t, reader); id == "" {
+		t.Fatal("the alert came without its ID")
+	}
+
 	// Another product does not announce alerts.
 	h, _, calendar := jointHarness(t, nil, nil)
-	_, reader := openJoinedStream(t, h, "types=*&closeafter=no&ping=0", "")
+	_, reader = openJoinedStream(t, h, "types=*&closeafter=no&ping=0", "")
 	calendar.events <- "event: other\ndata: {}\n\n"
 	calendar.events <- change("c1", `"CalendarEvent":"c"`)
 

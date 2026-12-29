@@ -349,6 +349,8 @@ func (j *joinedStream) render(owner *service, e event) string {
 		return "id: " + encodeEventID(j.ids) + "\n\n"
 	case owner != nil && !j.alerts(owner, e):
 		return "" // pings come from the primary
+	case e.data != "" && e.hasID:
+		return "event: " + e.name + "\nid: " + encodeEventID(j.ids) + "\ndata: " + strings.ReplaceAll(e.data, "\n", "\ndata: ") + "\n\n"
 	case e.data != "":
 		return "event: " + e.name + "\ndata: " + strings.ReplaceAll(e.data, "\n", "\ndata: ") + "\n\n"
 	case e.comment != "":
