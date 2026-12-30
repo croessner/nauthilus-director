@@ -594,6 +594,14 @@ func TestAlertEvents(t *testing.T) {
 		}
 	}
 
+	// Alerts of tasks take the same way.
+	for dataType, want := range map[string]bool{typeTaskAlert: true, typeCalendarAlert: false} {
+		leading := &joinedStream{call: &clientCall{products: &serviceSet{}}, wants: eventWants{types: map[string]bool{dataType: true}}}
+		if got := leading.render(nil, event{name: eventTaskAlert, data: "{}"}); (got != "") != want {
+			t.Fatalf("alert of a task, type %s: %q", dataType, got)
+		}
+	}
+
 	// Another product does not announce alerts.
 	h, _, calendar := jointHarness(t, nil, nil)
 	_, reader = openJoinedStream(t, h, "types=*&closeafter=no&ping=0", "")

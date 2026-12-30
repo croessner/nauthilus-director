@@ -48,11 +48,17 @@ const (
 	paramPing       = "ping"
 	allTypes        = "*"
 
-	// typeCalendarAlert has no objects and no state. It only stands for the events of its name.
+	// typeCalendarAlert and typeTaskAlert have no objects and no state. They only stand for the events of their names.
 	typeCalendarEvent  = "CalendarEvent"
 	typeCalendarAlert  = "CalendarAlert"
 	eventCalendarAlert = "calendarAlert"
+	typeTask           = "Task"
+	typeTaskAlert      = "TaskAlert"
+	eventTaskAlert     = "taskAlert"
 )
+
+// alertTypes are the data types by the names of their events.
+var alertTypes = map[string]string{eventCalendarAlert: typeCalendarAlert, eventTaskAlert: typeTaskAlert}
 
 // eventWants are the data types a client listens for.
 type eventWants struct {
@@ -347,7 +353,7 @@ func (j *joinedStream) render(owner *service, e event) string {
 		return "event: " + eventState + "\nid: " + encodeEventID(j.ids) + "\ndata: " + data + "\n\n"
 	case e.data == "" && e.hasID:
 		return "id: " + encodeEventID(j.ids) + "\n\n"
-	case (owner != nil || e.name == eventCalendarAlert) && !j.alerts(owner, e):
+	case (owner != nil || alertTypes[e.name] != "") && !j.alerts(owner, e):
 		return "" // pings come from the primary
 	case e.data != "" && e.hasID:
 		return "event: " + e.name + "\nid: " + encodeEventID(j.ids) + "\ndata: " + strings.ReplaceAll(e.data, "\n", "\ndata: ") + "\n\n"
@@ -360,9 +366,11 @@ func (j *joinedStream) render(owner *service, e event) string {
 	}
 }
 
-// alerts reports the alert of a calendar event that the client wants to hear of.
+// alerts reports the alert of a calendar event or a task that the client wants to hear of.
 func (j *joinedStream) alerts(owner *service, e event) bool {
-	return e.name == eventCalendarAlert && j.call.products.byDataType[typeCalendarAlert] == owner && j.wants.includes(typeCalendarAlert)
+	dataType := alertTypes[e.name]
+
+	return dataType != "" && j.call.products.byDataType[dataType] == owner && j.wants.includes(dataType)
 }
 
 // owned reduces a StateChange object to the wanted types of one product.

@@ -166,6 +166,11 @@ func (s *serviceSet) add(name string, settings config.JMAPServiceConfig, cfg Con
 	if s.byDataType[typeCalendarEvent] == added {
 		s.byDataType[typeCalendarAlert] = added
 	}
+
+	// Likewise for tasks (JMAP for tasks, section 5.4).
+	if s.byDataType[typeTask] == added {
+		s.byDataType[typeTaskAlert] = added
+	}
 }
 
 // view returns the products that a login is good for. Without the mail store one of the others leads, preferably one
