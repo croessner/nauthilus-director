@@ -196,6 +196,7 @@ func styleSlice(style string, explode bool, paramName string, paramLocation Para
 	for i, v := range values {
 		part, err = primitiveToString(v)
 		part = escapeParameterString(part, paramLocation, allowReserved)
+		part = escapeExplodedLabelValue(part, style, explode, paramLocation)
 		parts[i] = part
 		if err != nil {
 			return "", fmt.Errorf("error formatting '%s': %w", paramName, err)
@@ -204,7 +205,7 @@ func styleSlice(style string, explode bool, paramName string, paramLocation Para
 	return prefix + strings.Join(parts, separator), nil
 }
 
-func sortedKeys(strMap map[string]string) []string {
+func sortedKeys[V any](strMap map[string]V) []string {
 	keys := make([]string, len(strMap))
 	i := 0
 	for k := range strMap {
@@ -233,7 +234,10 @@ func marshalKnownTypes(value interface{}) (string, bool) {
 		return dateVal.Format(types.DateFormat), true
 	}
 
-	if t.ConvertibleTo(reflect.TypeOf(types.UUID{})) {
+	// A byte slice passes ConvertibleTo for an array type whatever its
+	// length, and the conversion itself panics unless the lengths match, so
+	// only an array can be a UUID.
+	if t.Kind() == reflect.Array && t.ConvertibleTo(reflect.TypeOf(types.UUID{})) {
 		u := v.Convert(reflect.TypeOf(types.UUID{}))
 		uuidVal := u.Interface().(types.UUID)
 		return uuidVal.String(), true
@@ -282,11 +286,61 @@ func styleStruct(style string, explode bool, paramName string, paramLocation Par
 		return s, nil
 	}
 
-	// Otherwise, we need to build a dictionary of the struct's fields. Each
-	// field may only be a primitive value.
+	fieldDict, err := structFieldDict(paramName, value, repeatsArrayProperties(style, explode, paramLocation))
+	if err != nil {
+		return "", err
+	}
+	return processFieldDict(style, explode, paramName, paramLocation, allowReserved, fieldDict)
+}
+
+// repeatsArrayProperties reports whether an array property of a styled object
+// is written by repeating its name once per element. OpenAPI leaves arrays
+// nested in styled objects undefined, but an exploded form object in a query
+// string writes each property as a parameter of its own, so an array property
+// has the same natural form as a top level exploded array. It is also the form
+// which bindParamsToExplodedObject reads. No other style has an equivalent.
+func repeatsArrayProperties(style string, explode bool, paramLocation ParamLocation) bool {
+	return style == "form" && explode && paramLocation == ParamLocationQuery
+}
+
+// propertyToStrings stringifies one property of a styled object. The result
+// holds a single string, unless repeatArrays is set and the property is an
+// array, in which case it holds one string per element, and none for an empty
+// array.
+func propertyToStrings(value interface{}, repeatArrays bool) ([]string, error) {
+	if repeatArrays && value != nil {
+		_, isStringer := value.(fmt.Stringer)
+		if !isStringer && isExplodedObjectArrayField(reflect.TypeOf(value)) {
+			v := reflect.Indirect(reflect.ValueOf(value))
+			strs := make([]string, v.Len())
+			for i := range strs {
+				elem := v.Index(i)
+				if (elem.Kind() == reflect.Pointer || elem.Kind() == reflect.Interface) && elem.IsNil() {
+					return nil, fmt.Errorf("cannot serialize null at index %d of an array property", i)
+				}
+				str, err := primitiveToString(elem.Interface())
+				if err != nil {
+					return nil, err
+				}
+				strs[i] = str
+			}
+			return strs, nil
+		}
+	}
+	str, err := primitiveToString(value)
+	if err != nil {
+		return nil, err
+	}
+	return []string{str}, nil
+}
+
+// structFieldDict flattens a struct into a dictionary of its property names
+// and stringified values. Each field may only be a primitive value, or an
+// array of them when repeatArrays is set. See propertyToStrings.
+func structFieldDict(paramName string, value interface{}, repeatArrays bool) (map[string][]string, error) {
 	v := reflect.ValueOf(value)
 	t := reflect.TypeOf(value)
-	fieldDict := make(map[string]string)
+	fieldDict := make(map[string][]string)
 
 	for i := 0; i < t.NumField(); i++ {
 		fieldT := t.Field(i)
@@ -307,14 +361,13 @@ func styleStruct(style string, explode bool, paramName string, paramLocation Par
 		if f.Type().Kind() == reflect.Pointer && f.IsNil() {
 			continue
 		}
-		str, err := primitiveToString(f.Interface())
+		strs, err := propertyToStrings(f.Interface(), repeatArrays)
 		if err != nil {
-			return "", fmt.Errorf("error formatting '%s': %w", paramName, err)
+			return nil, fmt.Errorf("error formatting '%s': %w", paramName, err)
 		}
-		fieldDict[fieldName] = str
+		fieldDict[fieldName] = strs
 	}
-
-	return processFieldDict(style, explode, paramName, paramLocation, allowReserved, fieldDict)
+	return fieldDict, nil
 }
 
 func styleMap(style string, explode bool, paramName string, paramLocation ParamLocation, allowReserved bool, value interface{}) (string, error) {
@@ -324,20 +377,31 @@ func styleMap(style string, explode bool, paramName string, paramLocation ParamL
 		}
 		return MarshalDeepObject(value, paramName)
 	}
-	v := reflect.ValueOf(value)
-
-	fieldDict := make(map[string]string)
-	for _, fieldName := range v.MapKeys() {
-		str, err := primitiveToString(v.MapIndex(fieldName).Interface())
-		if err != nil {
-			return "", fmt.Errorf("error formatting '%s': %w", paramName, err)
-		}
-		fieldDict[fieldName.String()] = str
+	fieldDict, err := mapFieldDict(paramName, value, repeatsArrayProperties(style, explode, paramLocation))
+	if err != nil {
+		return "", err
 	}
 	return processFieldDict(style, explode, paramName, paramLocation, allowReserved, fieldDict)
 }
 
-func processFieldDict(style string, explode bool, paramName string, paramLocation ParamLocation, allowReserved bool, fieldDict map[string]string) (string, error) {
+// mapFieldDict flattens a map into a dictionary of its keys and stringified
+// values. Each value may only be a primitive, or an array of them when
+// repeatArrays is set. See propertyToStrings.
+func mapFieldDict(paramName string, value interface{}, repeatArrays bool) (map[string][]string, error) {
+	v := reflect.ValueOf(value)
+
+	fieldDict := make(map[string][]string)
+	for _, fieldName := range v.MapKeys() {
+		strs, err := propertyToStrings(v.MapIndex(fieldName).Interface(), repeatArrays)
+		if err != nil {
+			return nil, fmt.Errorf("error formatting '%s': %w", paramName, err)
+		}
+		fieldDict[fieldName.String()] = strs
+	}
+	return fieldDict, nil
+}
+
+func processFieldDict(style string, explode bool, paramName string, paramLocation ParamLocation, allowReserved bool, fieldDict map[string][]string) (string, error) {
 	var parts []string
 
 	// This works for everything except deepObject. We'll handle that one
@@ -345,12 +409,16 @@ func processFieldDict(style string, explode bool, paramName string, paramLocatio
 	if style != "deepObject" {
 		if explode {
 			for _, k := range sortedKeys(fieldDict) {
-				v := escapeParameterString(fieldDict[k], paramLocation, allowReserved)
-				parts = append(parts, k+"="+v)
+				for _, str := range fieldDict[k] {
+					v := escapeParameterString(str, paramLocation, allowReserved)
+					v = escapeExplodedLabelValue(v, style, explode, paramLocation)
+					parts = append(parts, k+"="+v)
+				}
 			}
 		} else {
 			for _, k := range sortedKeys(fieldDict) {
-				v := escapeParameterString(fieldDict[k], paramLocation, allowReserved)
+				// Only an exploded property can hold several values.
+				v := escapeParameterString(fieldDict[k][0], paramLocation, allowReserved)
 				parts = append(parts, k)
 				parts = append(parts, v)
 			}
@@ -393,7 +461,7 @@ func processFieldDict(style string, explode bool, paramName string, paramLocatio
 				return "", fmt.Errorf("deepObject parameters must be exploded")
 			}
 			for _, k := range sortedKeys(fieldDict) {
-				v := fieldDict[k]
+				v := fieldDict[k][0]
 				part := fmt.Sprintf("%s[%s]=%s", escapedName, k, v)
 				parts = append(parts, part)
 			}
@@ -500,6 +568,16 @@ func primitiveToString(value interface{}) (string, error) {
 					"cannot serialize nested object of type %s: style-based parameter serialization ('style'/'schema') is only defined for primitives, arrays, and flat objects; declare the parameter with 'content: application/json' instead, or map the schema to a Go type implementing fmt.Stringer",
 					reflect.TypeOf(value).String())
 			}
+			if (kind == reflect.Slice || kind == reflect.Array) && !isByteSlice(t) {
+				// An array nested inside a styled object or array. Like
+				// nested objects, OpenAPI leaves this undefined, so there
+				// is no wire format we could produce here. The exception,
+				// an array property of an exploded form object, is handled
+				// by propertyToStrings.
+				return "", fmt.Errorf(
+					"cannot serialize nested array of type %s: style-based parameter serialization ('style'/'schema') is only defined for primitives, arrays of primitives, and flat objects; declare the parameter with 'content: application/json' or 'style: deepObject' instead, or map the schema to a Go type implementing fmt.Stringer",
+					reflect.TypeOf(value).String())
+			}
 			return "", fmt.Errorf("unsupported type %s", reflect.TypeOf(value).String())
 		}
 
@@ -531,6 +609,18 @@ func escapeParameterString(value string, paramLocation ParamLocation, allowReser
 	default:
 		return value
 	}
+}
+
+// escapeExplodedLabelValue percent-encodes each '.' in an already escaped
+// element or property value of an exploded label path parameter. The style
+// separates its parts with '.', which path escaping leaves alone as an
+// unreserved character, so "1.5" would otherwise arrive as two parts. See
+// https://github.com/oapi-codegen/runtime/issues/214
+func escapeExplodedLabelValue(escaped string, style string, explode bool, paramLocation ParamLocation) string {
+	if style != "label" || !explode || paramLocation != ParamLocationPath {
+		return escaped
+	}
+	return strings.ReplaceAll(escaped, ".", "%2E")
 }
 
 // escapeQueryAllowReserved percent-encodes a query parameter value while
