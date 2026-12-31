@@ -113,27 +113,28 @@ cases where round-tripping is not possible in principle.
 
 ##### Configuring query encoding
 
-By default, spaces in query strings are encoded as `+`, following Go's
-`net/url` (the form-urlencoded convention used by browsers). This is accepted
-by most servers, but it is *not* RFC 3986 compliant — some servers (for
-example, OData endpoints expecting `?filter=name%20eq%20'x'`) reject `+` for a
-space with `400 Bad Request`.
+By default, spaces in query strings are encoded as `%20`, per RFC 3986. Before
+v1.10.0 the default was `+`, following Go's `net/url` (the form-urlencoded
+convention used by browsers). That is accepted by most servers, but it is *not*
+RFC 3986 compliant — some servers (for example, OData endpoints expecting
+`?filter=name%20eq%20'x'`) reject `+` for a space with `400 Bad Request`,
+whereas servers that accept `+` also accept `%20`.
 
 Generated clients route all query escaping through the package-level
 `DefaultQueryEncoder`, so you can control this behavior. Two encoders ship out
 of the box:
 
-- `NetURLQueryEncoder` — the default; encodes a space as `+`.
-- `RFC3986QueryEncoder` — encodes a space as `%20` for strict RFC 3986
-  compliance.
+- `RFC3986QueryEncoder` — the default; encodes a space as `%20` for strict
+  RFC 3986 compliance.
+- `NetURLQueryEncoder` — encodes a space as `+`, the default before v1.10.0.
 
-To opt into RFC 3986 encoding, set the default once during program
+To restore the previous `+` encoding, set the default once during program
 initialization (it is not safe to mutate concurrently with in-flight requests,
 the same contract as `http.DefaultClient`):
 
 ```go
 func init() {
-    runtime.DefaultQueryEncoder = runtime.RFC3986QueryEncoder{}
+    runtime.DefaultQueryEncoder = runtime.NetURLQueryEncoder{}
 }
 ```
 
@@ -146,8 +147,7 @@ correct, media-type-defined behavior.
 - **Query and path values are percent-encoded.** Reserved characters
   (`&`, `=`, `#`, `?`, etc.) and non-ASCII bytes are escaped via
   `url.QueryEscape` / `url.PathEscape`. Spaces in query values are encoded
-  as `+` (form-urlencoded convention), matching `url.Values.Encode()`,
-  unless `DefaultQueryEncoder` is changed (see above).
+  as `%20` (RFC 3986), unless `DefaultQueryEncoder` is changed (see above).
 - **Header values are passed through raw.** Per RFC 7230 §3.2.6, header
   field values may contain visible ASCII plus space/tab; bytes ≥ `0x80` are
   `obs-text` and explicitly marked obsolete in RFC 9110. There is no
@@ -189,6 +189,31 @@ correct, media-type-defined behavior.
 - **`deepObject` requires `explode: true`.** Non-exploded `deepObject` has
   no well-defined wire format; an error is returned.
 
+#### `label`
+
+- **A `.` inside a value of an exploded `label` is sent as `%2E`.** The
+  style separates array elements and object properties with `.`, which is
+  also an ordinary character in a value: a decimal point, a version, a host
+  name. Path escaping leaves it alone as an unreserved character, so
+  `[1.5, 2.5]` would be written as `.1.5.2.5`, which reads as four elements.
+  `StyleParam*` writes `.1%2E5.2%2E5` for a path parameter instead, and
+  `BindStyledParameterWithOptions` splits an exploded label into its parts
+  before it unescapes them.
+- **Array elements holding a `.` need the raw path on the server.** A router
+  which hands over a path parameter it has already unescaped
+  (`BindStyledParameterOptions.ValueIsUnescaped`) has turned `%2E` back into
+  `.`, and so has a proxy which normalizes the URL, as RFC 3986 allows for
+  an unreserved character. Nothing then tells `1.5` from the two elements
+  `1` and `5`, and it binds as the two elements, without an error. A client
+  which follows RFC 6570, and so doesn't escape the `.`, gets the same.
+- **Object properties bind either way.** Each property starts with its name
+  and a `=`, so a part with no `=` is taken as the rest of the value before
+  it: `.ratio=0.25.version=1.2.3` binds as two properties, escaped or not.
+  Only a value which itself holds a `.` followed by something with a `=` in
+  it is misread.
+- **Primitives, and labels which aren't exploded, are unaffected.** Neither
+  is split on `.`.
+
 #### `spaceDelimited` / `pipeDelimited`
 
 - **Array-only.** Per the OpenAPI spec, these styles only apply to arrays
@@ -203,6 +228,17 @@ correct, media-type-defined behavior.
   conformant; `+` would be the form-urlencoded canonical form for space,
   but `spaceDelimited` is defined to use literal `%20`-equivalent space
   (the value bytes themselves are then encoded normally).
+
+#### Arrays inside styled objects
+
+- **Only exploded `form` query parameters support them.** OpenAPI leaves
+  arrays nested in styled objects undefined. An exploded `form` object writes
+  each property as a query parameter of its own, so this package writes and
+  reads an array property as a top-level exploded array: `{limit: 5, orderBy:
+  ["a", "b"]}` is `limit=5&orderBy=a&orderBy=b`. Every other style except
+  `deepObject`, which indexes the elements, returns an error.
+- **An empty array can not be told from an absent one**, since neither writes
+  anything. A null element is an error.
 
 #### Type-conversion edge cases
 
@@ -244,3 +280,57 @@ validates as `role: user` but a second `encoding/json` decode binds
 Without a validated value, or when the value cannot be bound into the
 destination type, `BindJSONBody` decodes the body with `encoding/json` exactly
 as before, so error responses are unchanged.
+
+### Form bodies
+
+`MarshalForm` and `BindForm` write and read `application/x-www-form-urlencoded`
+bodies. An array is written with indexed keys (`topic[0]=a&topic[1]=b`) and an
+object or a map with bracketed ones (`filter[role]=admin`), unless the
+property's encoding says otherwise.
+
+A time, a date, a UUID, or a type which implements `encoding.TextMarshaler` is
+a single value, whatever Go type it is made of: a `net.IP` is `ip=192.0.2.1`.
+Before v1.10.0 `MarshalForm` did not ask a type for its text, and wrote a
+`net.IP` as the array of bytes `ip[0]=192&ip[1]=0&ip[2]=2&ip[3]=1`. `BindForm`
+reads both, but a server on an older version of this package only reads the
+second. To keep sending that, set this once during program initialization (it
+is not safe to mutate concurrently with in-flight requests):
+
+```go
+func init() {
+    runtime.MarshalFormIgnoresTextMarshaler = true
+}
+```
+
+With it set, a self-marshaling struct is written as its exported fields, or
+not at all if it has none. Times, dates and UUIDs are single values either way,
+and so is anything under a property whose encoding declares a style.
+
+### Arrays in form bodies
+
+`BindForm` accepts the elements of an array by index (`topic[0]=a&topic[1]=b`),
+by repeating a key (`topic=a&topic=b`) or, where an encoding says so, in one
+delimited value (`topic=a,b`).
+
+Indexes have to run from `0` without a gap. `topic[0]=a&topic[2]=c` is an
+error, rather than an array with an empty element in the middle. An array is
+as long as its highest index says, so this keeps what a request can make the
+server allocate in proportion to what it sends.
+
+Before v1.10.0 a gap was accepted, and the elements a form did not name were
+left empty. To accept such forms again, set this once during program
+initialization (it is not safe to mutate concurrently with in-flight
+requests):
+
+```go
+func init() {
+    runtime.BindFormAllowsArrayGaps = true
+}
+```
+
+> [!WARNING]
+> With this set, a request decides how much memory the server allocates. The
+> 20-byte body `topic[4000000]=a` allocates four million elements, and a larger
+> index allocates more, until the process runs out of memory. Anyone who can
+> send a form body can do that. Set it only where every client is trusted, or
+> where something in front of `BindForm` has already refused such a form.
